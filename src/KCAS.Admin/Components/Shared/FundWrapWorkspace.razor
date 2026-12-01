@@ -1,0 +1,286 @@
+@using System.ComponentModel.DataAnnotations
+@using System.Globalization
+@using System.Security.Claims
+@using KCAS.Admin.Data
+@using Microsoft.EntityFrameworkCore
+@inject FundWrapAllocationService Wraps
+@inject ILogger<FundWrapWorkspace> Logger
+
+@if (error is not null) { <div class="alert alert-danger" role="alert">@error</div> }
+@if (notice is not null) { <div class="alert alert-success" role="status">@notice</div> }
+@if (book is not { } data)
+{
+    <p>@(Fund.Id == 0 ? "Save the fund before recording allocations." : busy ? "Loading wrap allocations..." : "Wrap allocations unavailable.")</p>
+}
+else
+{
+    <section class="mb-4" aria-labelledby="wrap-allocations-title">
+        <h2 class="h5" id="wrap-allocations-title">Effective allocation history</h2>
+        @if (data.Allocations.Length == 0) { <p>No effective allocations recorded.</p> }
+        else
+        {
+            <div class="table-responsive"><table class="table table-sm align-middle">
+                <thead><tr><th>Effective at close</th><th>Allocation</th><th>Evidence</th><th>Recorded by</th><th>Status</th></tr></thead>
+                <tbody>
+                @foreach (var r in data.Allocations.OrderByDescending(a => a.Input.EffectiveOn).ThenByDescending(a => a.Id))
+                {
+                    <tr @key="r.Id">
+                        <th scope="row">@Format(r.Input.EffectiveOn)</th>
+                        <td><details><summary>@r.Input.Weights.Holdings.Length securities, @r.Input.Weights.CashPercent% cash</summary>
+                            <ul class="mb-0">@foreach (var h in r.Input.Weights.Holdings) { <li>@Name(h.Security): @h.Percent%</li> }</ul>
+                        </details></td>
+                        <td class="text-break">@r.Input.Reference</td>
+                        <td>@r.Actor<br /><small>Revision #@r.Id · @r.RecordedUtc.ToString("yyyy-MM-dd HH:mm") UTC</small></td>
+                        <td>@(r.Id != data.Allocations.First(a => a.Input.EffectiveOn == r.Input.EffectiveOn).Id ? "Superseded"
+                            : r.Input.EffectiveOn == data.Allocations.Max(a => a.Input.EffectiveOn) ? "Current" : "Historical")</td>
+                    </tr>
+                }
+                </tbody>
+            </table></div>
+        }
+        @if (CanManage && !data.Archived)
+        {
+            <div class="d-flex flex-wrap gap-2 mb-3">
+                <button type="button" class="btn btn-outline-primary" disabled="@busy" @onclick="() => EditWeights(false)">Record allocation</button>
+                <button type="button" class="btn btn-outline-secondary" disabled="@busy" @onclick="() => EditWeights(true)">New what-if scenario</button>
+                <button type="button" class="btn btn-outline-secondary" disabled="@busy" @onclick="EditCloses">Record dated prices</button>
+            </div>
+        }
+        @if (data.Closes.Length > 0)
+        {
+            <details><summary>Dated price evidence (@data.Closes.Length)</summary>
+                <div class="table-responsive"><table class="table table-sm">
+                    <thead><tr><th>Close date</th><th>Observations</th><th>Evidence</th><th>Recorded by</th></tr></thead>
+                    <tbody>@foreach (var r in data.Closes.OrderByDescending(c => c.Input.Date).ThenByDescending(c => c.Id))
+                    {
+                        <tr @key="r.Id"><th scope="row">@Format(r.Input.Date)</th>
+                            <td><details><summary>@r.Input.Quotes.Length securities</summary>
+                                <ul class="mb-0">@foreach (var q in r.Input.Quotes)
+                                { <li>@Name(q.Security): price @(q.Price?.ToString("G") ?? "-"); return index @(q.TotalReturnIndex?.ToString("G") ?? "-")</li> }</ul>
+                            </details></td>
+                            <td class="text-break">@r.Input.Reference</td><td>@r.Actor (#@r.Id)</td></tr>
+                    }</tbody>
+                </table></div>
+            </details>
+        }
+        @if (data.Scenarios.Length > 0)
+        {
+            <details class="mt-2"><summary>Saved what-if allocations</summary>
+                <ul class="mt-2 mb-0">@foreach (var s in ActiveScenarios)
+                {
+                    <li><strong>@s.Input.Name</strong>: @s.Input.Weights.CashPercent% cash; @string.Join(", ", s.Input.Weights.Holdings.Select(h => $"{Name(h.Security)} {h.Percent}%"))</li>
+                }</ul>
+            </details>
+        }
+    </section>
+    @if (editor != Edit.None && CanManage && !data.Archived)
+    {
+        <section class="border-top py-3 mb-3" aria-labelledby="wrap-editor-title">
+            <h2 class="h5" id="wrap-editor-title">@(editor == Edit.Scenario ? "What-if allocation" : editor == Edit.Close ? "Dated prices" : "Effective allocation")</h2>
+            <fieldset disabled="@busy">
+                <div class="row g-3">
+                    @if (editor == Edit.Scenario)
+                    {
+                        <label class="col-md-6">Scenario name<input class="form-control" maxlength="100" @bind="scenarioName" /></label>
+                    }
+                    else
+                    {
+                        <label class="col-md-3">@(editor == Edit.Close ? "Close date" : "Effective date (at close)")<InputDate class="form-control" @bind-Value="effectiveOn" /></label>
+                        <label class="col-md-6">@(editor == Edit.Allocation && data.Allocations.Any(r => r.Input.EffectiveOn == effectiveOn) ? "Evidence and correction reason" : "Evidence reference")
+                            <input class="form-control" maxlength="400" @bind="reference" /></label>
+                    }
+                    @if (editor != Edit.Close)
+                    {
+                        <label class="col-md-3">Cash weight (%)<input class="form-control" type="number" min="0" max="100" step="any" @bind="cashWeight" /></label>
+                    }
+                </div>
+                <div class="table-responsive"><table class="table table-sm mt-2">
+                    <thead><tr><th>Underlying security</th>
+                        @if (editor == Edit.Close) { <th>Closing price</th><th>Total-return index</th> } else { <th>Weight (%)</th> }
+                        <th></th></tr></thead>
+                    <tbody>@foreach (var row in entries)
+                    {
+                        <tr @key="row">
+                            <td><select class="form-select" aria-label="Underlying security" @bind="row.Key">
+                                <option value="">Select security</option>@foreach (var s in data.Securities) { <option value="@s.Key">@s.Name (@s.Key)</option> }
+                            </select></td>
+                            @if (editor == Edit.Close)
+                            {
+                                <td><input type="number" step="any" class="form-control" aria-label="Closing price" @bind="row.Price" /></td>
+                                <td><input type="number" step="any" class="form-control" aria-label="Total-return index" @bind="row.Index" /></td>
+                            }
+                            else
+                            {
+                                <td><input type="number" min="0" max="100" step="any" class="form-control" aria-label="Weight percent" @bind="row.Weight" /></td>
+                            }
+                            <td><button type="button" class="btn btn-sm btn-outline-secondary" @onclick="() => entries.Remove(row)">Remove</button></td>
+                        </tr>
+                    }</tbody>
+                </table></div>
+                @if (editor != Edit.Close) { <p>Allocation total: <strong>@(entries.Sum(r => r.Weight) + cashWeight)%</strong></p> }
+                <div class="d-flex flex-wrap gap-2">
+                    <button type="button" class="btn btn-outline-secondary" disabled="@(entries.Count >= 150)" @onclick="() => entries.Add(new())">Add security</button>
+                    <button type="button" class="btn btn-primary" @onclick="Save">@(editor == Edit.Scenario ? "Save scenario" : editor == Edit.Close ? "Save prices" : "Save effective allocation")</button>
+                    <button type="button" class="btn btn-outline-secondary" @onclick="() => editor = Edit.None">Cancel</button>
+                </div>
+            </fieldset>
+        </section>
+    }
+    <section class="border-top pt-3" aria-labelledby="wrap-growth-title">
+        <h2 class="h5" id="wrap-growth-title">Calculated monthly wrap growth</h2>
+        <fieldset disabled="@busy">
+            <div class="row g-3 align-items-end">
+                <label class="col-sm-6 col-lg-3">First month<input class="form-control" type="month" value="@firstMonth" @onchange="e => firstMonth = ReadMonth(e)" /></label>
+                <label class="col-sm-6 col-lg-3">Last completed month<input class="form-control" type="month" value="@lastMonth" @onchange="e => lastMonth = ReadMonth(e)" /></label>
+                <label class="col-sm-6 col-lg-3">Return basis<select class="form-select" @bind="basis"><option value="price">Price / capital series</option><option value="total">Total-return indices</option></select></label>
+                <label class="col-sm-6 col-lg-3">Compare what-if<select class="form-select" @bind="compareId">
+                    <option value="0">None</option>@foreach (var s in ActiveScenarios) { <option value="@s.Id">@s.Input.Name</option> }
+                </select></label>
+                <label class="col-sm-6 col-lg-3">Annual cash return (%)<input type="number" step="any" class="form-control" @bind="annualCash" /></label>
+                <label class="col-sm-6 col-lg-3">Annual wrap fee (%)<input type="number" step="any" min="0" max="25" class="form-control" @bind="annualFee" /></label>
+                @if (annualFee.HasValue) { <label class="col-sm-12 col-lg-6">Fee basis / assumption<input class="form-control" maxlength="400" @bind="feeReference" /></label> }
+                <label class="col-12"><input type="checkbox" class="form-check-input" @bind="estimate" /> Allow estimated closes between month-ends</label>
+            </div>
+            <button type="button" class="btn btn-primary mt-3" @onclick="Calculate">Calculate monthly growth</button>
+        </fieldset>
+        @if (report is { } result)
+        {
+            <p class="text-body-secondary mt-3 mb-1">Model return, not a published NAV or client account return. Cash: @result.Request.AnnualCashPercent% per year.
+                @if (result.Request.AnnualWrapFeePercent is decimal fee)
+                { <span> Annual wrap fee: @fee% (@result.Request.FeeReference). Excludes performance fees and client-specific charges.</span> }
+                else { <span> No fee basis entered; net return is not calculated.</span> }</p>
+            @if (result.ScenarioName is { } name) { <p class="mb-1">What-if: <strong>@name</strong> (applied once at the opening close).</p> }
+            <a class="btn btn-sm btn-outline-secondary my-2" download="wrap-monthly-growth.csv" href="@Csv(result)">Download monthly CSV</a>
+            <div class="table-responsive"><table class="table table-sm align-middle">
+                <thead><tr><th>Month</th><th>Allocation changes</th><th>Gross</th><th>Fee drag</th><th>Net</th>
+                    @if (result.ScenarioName is not null) { <th>What-if gross</th><th>What-if net</th> }<th>Evidence</th></tr></thead>
+                <tbody>@for (var i = 0; i < result.Effective.Length; i++)
+                {
+                    var r = result.Effective[i];
+                    var comparison = result.Scenario.ElementAtOrDefault(i);
+                    <tr><th scope="row">@Month(r.MonthEnd)</th><td>@string.Join(", ", r.Changes.Select(Format))</td>
+                        <td>@Percent(r.Gross)</td><td>@Percent(r.FeeDrag)</td><td>@Percent(r.Net)</td>
+                        @if (comparison is not null) { <td>@Percent(comparison.Gross)</td><td>@Percent(comparison.Net)</td> }
+                        <td>@Status(r) @r.Detail @if (comparison?.Gross is null && comparison is not null) { <span>What-if: @comparison.Detail</span> }</td></tr>
+                }</tbody>
+            </table></div>
+        }
+    </section>
+}
+
+@code {
+    [Parameter, EditorRequired] public ModelFund Fund { get; set; } = null!;
+    [Parameter, EditorRequired] public ClaimsPrincipal Actor { get; set; } = null!;
+    [Parameter] public bool CanManage { get; set; }
+    [Parameter] public EventCallback OnSaved { get; set; }
+
+    private enum Edit { None, Allocation, Scenario, Close }
+    private sealed class Entry
+    {
+        public string Key { get; set; } = "";
+        public decimal Weight { get; set; }
+        public decimal? Price { get; set; }
+        public decimal? Index { get; set; }
+    }
+
+    private Edit editor;
+    private List<Entry> entries = [];
+    private WrapBook? book;
+    private WrapReturnReport? report;
+    private string? error, notice;
+    private bool busy, estimate;
+    private DateOnly effectiveOn = DateOnly.FromDateTime(DateTime.Today);
+    private string reference = "", scenarioName = "", basis = "price";
+    private string firstMonth = Month(DateOnly.FromDateTime(DateTime.Today).AddMonths(-12));
+    private string lastMonth = Month(DateOnly.FromDateTime(DateTime.Today).AddMonths(-1));
+    private string feeReference = "";
+    private decimal cashWeight, annualCash;
+    private decimal? annualFee;
+    private long compareId;
+    private IEnumerable<WrapRecord<WrapScenario>> ActiveScenarios => (book?.Scenarios ?? []).GroupBy(s => s.Input.Name, StringComparer.OrdinalIgnoreCase).Select(g => g.First());
+
+    protected override Task OnInitializedAsync() => Fund.Id > 0 ? Work(Load) : Task.CompletedTask;
+    private async Task Load() => book = await Wraps.LoadAsync(Fund.Id, Actor);
+
+    private void EditWeights(bool whatIf)
+    {
+        editor = whatIf ? Edit.Scenario : Edit.Allocation;
+        effectiveOn = DateOnly.FromDateTime(DateTime.Today);
+        reference = scenarioName = "";
+        var current = book?.Allocations.OrderByDescending(r => r.Input.EffectiveOn).ThenByDescending(r => r.Id).FirstOrDefault()?.Input.Weights;
+        cashWeight = current?.CashPercent ?? 0;
+        entries = current?.Holdings.Select(h => new Entry { Key = h.Security, Weight = h.Percent }).ToList() ?? [new()];
+    }
+
+    private void EditCloses()
+    {
+        editor = Edit.Close;
+        effectiveOn = DateOnly.FromDateTime(DateTime.Today);
+        reference = "";
+        entries = [new()];
+    }
+
+    private Task Save() => Work(async () =>
+    {
+        var weights = new WrapWeights(cashWeight, entries.Select(e => new WrapWeight(e.Key, e.Weight)).ToArray());
+        var revision = book!.Revision;
+        var id = editor switch
+        {
+            Edit.Allocation => await Wraps.RecordAllocationAsync(Fund.Id, revision, new(effectiveOn, reference, weights), Actor),
+            Edit.Scenario => await Wraps.SaveScenarioAsync(Fund.Id, revision, new(scenarioName, weights), Actor),
+            Edit.Close => await Wraps.RecordCloseAsync(Fund.Id, revision,
+                new(effectiveOn, reference, entries.Select(e => new WrapQuote(e.Key, e.Price, e.Index)).ToArray()), Actor),
+            _ => throw new InvalidOperationException("No wrap editor is open.")
+        };
+        if (editor == Edit.Scenario) compareId = id;
+        editor = Edit.None;
+        report = null;
+        notice = $"Saved record #{id}.";
+        await Load();
+        await OnSaved.InvokeAsync();
+    });
+
+    private Task Calculate() => Work(async () =>
+    {
+        report = null;
+        report = await Wraps.CalculateAsync(Fund.Id, new(ParseMonth(firstMonth), ParseMonth(lastMonth), basis == "total",
+            estimate, annualCash, annualFee, feeReference.Trim(), compareId == 0 ? null : compareId), Actor);
+    });
+
+    private async Task Work(Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        error = notice = null;
+        try { await action(); }
+        catch (ValidationException ex) { error = ex.Message; }
+        catch (DbUpdateConcurrencyException) { await Load(); error = "The fund changed. Review the current records before saving again."; }
+        catch (UnauthorizedAccessException) { error = "You do not have permission for this action."; }
+        catch (Exception ex) { Logger.LogError(ex, "Wrap allocation action failed"); error = "Could not complete the wrap allocation action."; }
+        finally { busy = false; }
+    }
+
+    private string Name(string key) => book?.Securities.FirstOrDefault(s => s.Key == key)?.Name ?? key;
+    private static string Format(DateOnly d) => d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    private static string Month(DateOnly d) => d.ToString("yyyy-MM", CultureInfo.InvariantCulture);
+    private static string Percent(double? d) => d?.ToString("P2", CultureInfo.CurrentCulture) ?? "-";
+    private static string ReadMonth(ChangeEventArgs e) => Convert.ToString(e.Value, CultureInfo.InvariantCulture) ?? "";
+    private static DateOnly ParseMonth(string month) =>
+        DateOnly.TryParseExact(month + "-01", "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date)
+            ? date : throw new ValidationException("Select the first and last report months.");
+    private static string Status(WrapMonthReturn r) => r.Gross is null ? "Unavailable." : r.Estimated ? "Estimated." : "Observed inputs.";
+
+    private static string Csv(WrapReturnReport r)
+    {
+        static string Cell(string value) => "\"" + value.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
+        static string Number(double? value) => value?.ToString("G17", CultureInfo.InvariantCulture) ?? "";
+        var lines = r.Effective.Select((m, i) =>
+        {
+            var s = r.Scenario.ElementAtOrDefault(i);
+            return string.Join(",", Month(m.MonthEnd), Cell(string.Join("; ", m.Changes.Select(Format))), Number(m.Gross),
+                Number(m.FeeDrag), Number(m.Net), Cell(Status(m)), Cell(m.Detail), Number(s?.Gross), Number(s?.Net), Cell(s?.Detail ?? ""));
+        });
+        return "data:text/csv;charset=utf-8," + Uri.EscapeDataString(
+            "Month,Effective changes,Gross return,Fee drag,Net return,Status,Detail,What-if gross,What-if net,What-if detail\r\n" + string.Join("\r\n", lines));
+    }
+}

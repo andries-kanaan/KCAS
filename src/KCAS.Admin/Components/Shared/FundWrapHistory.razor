@@ -1,0 +1,94 @@
+@using System.Globalization
+@using System.Security.Claims
+@using KCAS.Admin.Data
+@inject FundWrapHistoryService History
+@inject ILogger<FundWrapHistory> Logger
+
+<h2 class="h5">Workbook growth history</h2>
+@if (loadFailed) { <p role="alert">This growth history could not be loaded.</p> }
+else if (loading) { <p>Loading growth history...</p> }
+else if (record is not { } r) { <p>No workbook growth history has been recorded for this fund.</p> }
+else
+{
+    var latest = r.Rows[^1];
+    var annualised = Math.Pow((double)(latest.Index / r.Input.BaseIndex), 12d / r.Rows.Length) - 1;
+    <dl class="row mb-3">
+        <dt class="col-sm-3">Last complete month</dt><dd class="col-sm-9">@latest.Source.MonthEnd.ToString("MMM yyyy")</dd>
+        <dt class="col-sm-3">Linked growth index</dt><dd class="col-sm-9">@latest.Index.ToString("N4") (base @r.Input.BaseIndex.ToString("G"))</dd>
+        <dt class="col-sm-3">Annualised return</dt><dd class="col-sm-9">@annualised.ToString("P2")</dd>
+        <dt class="col-sm-3">Recorded through</dt><dd class="col-sm-9">@r.Input.RecordedThrough.ToString("MMM yyyy")</dd>
+    </dl>
+    <details class="mb-3"><summary>Series and model basis</summary>
+        <p class="mt-2 mb-1">@r.Input.Reference</p>
+        <p class="mb-1">Later months use fixed monthly weights: @string.Join(", ", r.Input.ModelWeights.Holdings.Select(h => $"{Name(h.Security)} {h.Percent}%")).
+            Fee convention: @r.Input.AnnualFeePercent% per year divided by 12. This is a workbook reconstruction, not a published NAV or a replay of effective allocation instructions.</p>
+        @if (r.Input.UnallocatedPercent > 0)
+        {
+            <p>Unallocated in workbook: @r.Input.UnallocatedPercent%. It contributes nothing to the workbook calculation and is not a recorded cash holding.</p>
+        }
+        <small>Revision #@r.Id · Recorded by @r.Actor on @r.SavedUtc.ToString("yyyy-MM-dd HH:mm") UTC</small>
+    </details>
+    <div class="d-flex flex-wrap align-items-end gap-3 mb-3">
+        <label>Year<select class="form-select" @bind="year">
+            <option value="0">All years</option>
+            @foreach (var y in r.Rows.Select(m => m.Source.MonthEnd.Year).Distinct().Reverse()) { <option value="@y">@y</option> }
+        </select></label>
+        @if (year != 0)
+        {
+            var selected = r.Rows.Where(m => m.Source.MonthEnd.Year == year).ToArray();
+            if (selected.Length > 0)
+            {
+                var growth = selected.Aggregate(1m, (acc, m) => acc * (1 + m.Return)) - 1;
+                <p class="mb-1"><strong>@year @(selected.Length == 12 ? "return" : "partial-year return"):</strong> @Percent(growth)</p>
+            }
+        }
+    </div>
+    <div class="table-responsive"><table class="table table-sm align-middle">
+        <thead><tr><th>Month</th><th>Basis</th><th class="text-end">Workbook return</th><th class="text-end">KCAS return</th><th class="text-end">Growth index</th><th>Source</th></tr></thead>
+        <tbody>@foreach (var m in r.Rows.Where(m => year == 0 || m.Source.MonthEnd.Year == year).Reverse())
+        {
+            <tr @key="m.Source.MonthEnd"><th scope="row">@m.Source.MonthEnd.ToString("MMM yyyy")</th>
+                <td>@(m.Calculated ? "Weighted calculation" : "Workbook record")</td>
+                <td class="text-end">@Percent(m.Source.WorkbookReturn)</td><td class="text-end">@Percent(m.Return)</td>
+                <td class="text-end">@m.Index.ToString("N4")</td><td>
+                    @if (m.Calculated)
+                    {
+                        <details><summary>@m.Source.Cell</summary><ul class="mb-0">
+                            @foreach (var i in m.Source.Inputs)
+                            { <li>@Name(i.Security): @Percent(i.Return) <small class="text-break">(@i.Source)</small></li> }
+                        </ul></details>
+                    }
+                    else { @m.Source.Cell }
+                </td></tr>
+        }</tbody>
+    </table></div>
+}
+
+@code {
+    [Parameter, EditorRequired] public ModelFund Fund { get; set; } = null!;
+    [Parameter, EditorRequired] public ClaimsPrincipal Actor { get; set; } = null!;
+    [Parameter] public IReadOnlyList<ModelSecurity> Securities { get; set; } = [];
+    private WrapHistoryRecord? record;
+    private int year;
+    private bool loading, loadFailed;
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (Fund.Id == 0) return;
+        loading = true;
+        try
+        {
+            record = await History.LoadAsync(Fund.Id, Actor);
+            year = record?.Rows.LastOrDefault()?.Source.MonthEnd.Year ?? 0;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Could not load wrap history for fund {FundId}", Fund.Id);
+            loadFailed = true;
+        }
+        finally { loading = false; }
+    }
+
+    private string Name(string key) => Securities.FirstOrDefault(s => s.Key == key)?.Name ?? key;
+    private static string Percent(decimal value) => value.ToString("P4", CultureInfo.CurrentCulture);
+}

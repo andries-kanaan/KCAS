@@ -80,15 +80,19 @@ public sealed class ClientOnboardingModel
     public string ContentHash { get; set; } = "";
     public string ChecksContentHash { get; set; } = "";
     public ClientBraRiskReport? BraRiskReport { get; set; }
+    public ClientAcceptanceBraBasis? BraBasis { get; set; }
+    public bool BraGateConfigured { get; set; }
+    public string? BraRiskBlocker { get; set; }
     public ClientOnboardingImportReceipt? ImportedReview { get; set; }
     public string MaterialHash { get; set; } = "";
     public bool CanPrepare { get; set; }
     public bool CanDecide { get; set; }
     public bool IsAccepted => Decisions.FirstOrDefault() is { Decision: "Accepted", ImportSourceReference: null } decision && decision.ContentHash == ContentHash && IsReady && Request?.Status != "AwaitingCodex";
     public bool IsReady => CheckBlockers.Count == 0 && IntakeBlockers.Count == 0;
+    public bool IsDecisionReady => IsReady && BraRiskBlocker is null;
     public string Status => !Client.RequiresClientAcceptance ? "Acceptance workflow not started"
         : IsAccepted ? "Accepted" : Decisions.FirstOrDefault()?.Decision == "Declined" ? "Declined"
-        : Request?.Status == "AwaitingCodex" ? "Awaiting Codex review" : IsReady ? "Ready for KI decision" : "Preparation required";
+        : Request?.Status == "AwaitingCodex" ? "Awaiting Codex review" : IsDecisionReady ? "Ready for KI decision" : "Preparation required";
 }
 
 public sealed record ClientCodexNotification(int ClientId, string ClientName, string Status, string Brief);

@@ -52,6 +52,28 @@
     </section>
     @if (snapshot is not null)
     {
+        @if (CanImport)
+        {
+            <section class="work-area">
+                <h2 class="h5">Publish KCAS pilot fund rates</h2>
+                <p>Opening portfolio and business schedules stay dated @Date(snapshot.AsOf).</p>
+                <fieldset disabled="@busy" class="d-flex flex-wrap align-items-end gap-2">
+                    <label>Rate reference date<input class="form-control" type="date" @bind="rateDate" @bind:after="ClearBaselineReview" /></label>
+                    <button type="button" class="btn btn-outline-primary" @onclick="ReviewBaseline">Review published fund rates</button>
+                </fieldset>
+                @if (baselineReview is { } b)
+                {
+                    @foreach (var blocker in b.Blockers) { <div class="alert alert-warning mt-2">@blocker</div> }
+                    <AumProjectionGrid Table="@(new AumReportTable("Pilot fund changes", ["Fund", "Current", "Proposed", "Source date", "Revision", "Source"],
+                        b.Rates.Select(r => new object?[] { r.Fund, Percent(r.PreviousCar), Percent(r.ProposedCar), r.AsOf, r.ValuationId, r.Source }).ToList()))" />
+                    <details class="mb-3"><summary>Opening portfolio coverage (@Date(b.OpeningAsOf))</summary>
+                        <AumProjectionGrid Table="@(new AumReportTable("", ["Fund", "Holdings", "Opening ZAR"],
+                            b.Coverage.Select(c => new object?[] { c.Fund, c.Holdings, c.Opening }).ToList()))" />
+                    </details>
+                    <button type="button" class="btn btn-primary" disabled="@(busy || b.Blockers.Length > 0)" @onclick="PublishBaseline">Publish reviewed rates</button>
+                }
+            </section>
+        }
         <section class="work-area">
             <h2>Return assumptions</h2>
             <p class="text-muted">Equity Offshore and IBKR are modelled separately within the existing EO wrapper. No merger or additional opening AUM is assumed.</p>
@@ -175,6 +197,8 @@ else if (!busy)
     private string? error, notice;
     private ClaimsPrincipal user = new();
     private bool CanImport => user.IsInRole(KcasRoles.Administrator);
+    private DateOnly rateDate = DateOnly.FromDateTime(DateTime.Today);
+    private AumBaselineReview? baselineReview;
     private AumSnapshotInfo? snapshot;
     private AumSavedProjection? run;
     private AumSavedRunInfo[] saved = [];
@@ -209,6 +233,7 @@ else if (!busy)
     private void SetSnapshot(AumSnapshotInfo? value)
     {
         snapshot = value;
+        baselineReview = null;
         rates = value?.Funds.Select(f => new RateEntry(f)).ToArray() ?? [];
         name = "Default forecast";
         custom = false;
@@ -223,6 +248,23 @@ else if (!busy)
         name = "Default forecast";
         await RunPreview([]);
         notice = "Workbook defaults restored.";
+    });
+
+    private void ClearBaselineReview() => baselineReview = null;
+
+    private Task ReviewBaseline() => Work(async () =>
+    {
+        baselineReview = null;
+        if (snapshot is not null) baselineReview = await Projections.ReviewFundRatesAsync(snapshot.Id, rateDate, user);
+    });
+
+    private Task PublishBaseline() => Work(async () =>
+    {
+        if (snapshot is null || baselineReview is null) return;
+        var published = await Projections.PublishFundRatesAsync(snapshot.Id, rateDate, baselineReview.Stamp, user);
+        SetSnapshot(published);
+        await RunPreview([]);
+        notice = "Published a new AUM baseline with the reviewed pilot fund rates. Saved scenarios were not changed.";
     });
 
     private Task Preview() => Work(async () =>

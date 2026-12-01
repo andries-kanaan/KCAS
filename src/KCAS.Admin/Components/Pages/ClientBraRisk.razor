@@ -16,7 +16,7 @@
         <div class="header-actions no-print">
             <a class="btn btn-outline-secondary" href="@($"/clients/{ClientId}/risk")">Compliance risk</a>
             <a class="btn btn-outline-secondary" href="@($"/clients/{ClientId}/onboarding")">Client acceptance</a>
-            @if (model.CanPrepare) { <a class="btn btn-primary" href="@($"/clients/{ClientId}/risk/bra/update")">Update proposal</a> }
+            @if (model.CanPrepare && !(model.ClientReview.IsAccepted && model.ClientReview.BraGateConfigured)) { <a class="btn btn-primary" href="@($"/clients/{ClientId}/risk/bra/update")">Update proposal</a> }
             @if (model.Report is not null) { <button class="btn btn-outline-secondary" @onclick="PrintAsync">Print report</button> }
         </div>
     </div>
@@ -32,9 +32,13 @@
         <section class="work-area">
             <h2>Review basis</h2>
             <p><strong>@report.PerformedBy</strong> · @report.RecordedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm") · Recorded by: @report.RecordedBy</p>
+            @if (content.Basis is { } basis)
+            {
+                <p class="text-break"><strong>Controlled BRA at recording:</strong> @basis.Label</p>
+            }
             <p><strong>BRA reference:</strong> @report.BraReference</p>
             <p><strong>Scope:</strong> @content.Scope</p>
-            <p><strong>Review context:</strong> @(report.ImportPackageId is not null ? "Transferred source proposal; live review must reconfirm the context." : model.IsCurrent ? "Matches the current recorded client checks." : "Client checks have changed since this proposal. Review before relying on the residual judgements.")</p>
+            <p><strong>Review context:</strong> @(report.ImportPackageId is not null ? "Transferred source proposal; live review must reconfirm the context." : model.ClientReview.IsAccepted && report.Id == model.ClientReview.BraRiskReport?.Id ? "Retained with the recorded KI acceptance." : model.IsCurrent ? "Matches the current checks and BRA basis." : "The checks or BRA basis no longer match this report. Refresh before relying on its conclusions.")</p>
             <p>Score = likelihood × impact. Inputs: 1–3. Bands: Low 1–2; Moderate 3–4; High 6–9.</p>
             <div class="table-responsive">
                 <table class="table bra-comparison"><thead><tr><th>Risk</th><th>Before controls</th><th>After controls</th><th>Control effect</th></tr></thead><tbody>

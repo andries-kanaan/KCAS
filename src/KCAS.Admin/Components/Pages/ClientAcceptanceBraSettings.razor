@@ -1,0 +1,89 @@
+@page "/compliance/business-risk/acceptance-basis"
+@rendermode InteractiveServer
+@attribute [Authorize(Policy = KcasPermissions.ComplianceView)]
+@using KCAS.Admin.Data
+@using Microsoft.EntityFrameworkCore
+@inject IDbContextFactory<ApplicationDbContext> DbFactory
+@inject AuthenticationStateProvider Authentication
+
+<PageTitle>Client acceptance BRA basis</PageTitle>
+<div class="page-header">
+    <h1>Client acceptance BRA basis</h1>
+    <a class="btn btn-outline-secondary" href="/compliance/business-risk">Business risk assessments</a>
+</div>
+@if (error is not null) { <p class="alert alert-danger" role="alert">@error</p> }
+@if (message is not null) { <p class="alert alert-success" role="status">@message</p> }
+<section class="work-area">
+    <h2>Current basis</h2>
+    @if (basis is not null)
+    {
+        <p><strong>@basis.Label</strong></p>
+        <p class="text-break">@basis.Location</p>
+    }
+    else
+    {
+        <p>@(configured ? "No eligible BRA basis. Pending acceptance remains blocked." : "Not registered. The BRA-linked acceptance requirement is not active.")</p>
+    }
+</section>
+@if (canManage)
+{
+    <section class="work-area">
+        <h2>Register a version</h2>
+        <div class="row g-3">
+            <div class="col-md-8"><label class="form-label" for="basis-title">Title</label><input class="form-control" id="basis-title" maxlength="191" @bind="title" /></div>
+            <div class="col-md-4"><label class="form-label" for="basis-version">Version</label><input class="form-control" id="basis-version" maxlength="191" @bind="version" /></div>
+            <div class="col-12"><label class="form-label" for="basis-location">Document location</label><input class="form-control" id="basis-location" maxlength="1024" @bind="location" /></div>
+            @if (canRecordAdoption)
+            {
+                <div class="col-12 form-check ms-3"><input class="form-check-input" type="checkbox" id="basis-adopted" @bind="alreadyAdopted" /><label class="form-check-label" for="basis-adopted">Record an existing management approval</label></div>
+                @if (alreadyAdopted)
+                {
+                    <div class="col-12"><label class="form-label" for="basis-resolution">Signed approval or resolution reference</label><input class="form-control" id="basis-resolution" maxlength="1024" @bind="approvalReference" /></div>
+                }
+            }
+            <div class="col-12"><label class="form-label" for="basis-reason">Change reason</label><input class="form-control" id="basis-reason" maxlength="1024" @bind="reason" /></div>
+        </div>
+        <button class="btn btn-primary mt-3" disabled="@busy" @onclick="SaveAsync">@(alreadyAdopted ? "Record adopted basis" : "Register working draft")</button>
+    </section>
+}
+
+@code {
+    private ClientAcceptanceBraBasis? basis;
+    private bool configured, canManage, canRecordAdoption, alreadyAdopted, busy;
+    private string title = "", version = "", location = "", reason = "", approvalReference = "";
+    private string? error, message;
+
+    protected override async Task OnInitializedAsync()
+    {
+        var user = (await Authentication.GetAuthenticationStateAsync()).User;
+        canManage = user.HasClaim(KcasClaimTypes.Permission, KcasPermissions.ComplianceManage);
+        canRecordAdoption = user.HasClaim(KcasClaimTypes.Permission, KcasPermissions.ComplianceApprove);
+        await RefreshAsync();
+        title = basis?.Title ?? "";
+    }
+
+    private async Task RefreshAsync()
+    {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        (configured, basis) = await ClientAcceptanceBraBasis.LoadAsync(db);
+    }
+
+    private async Task SaveAsync()
+    {
+        if (busy) return;
+        busy = true;
+        error = message = null;
+        try
+        {
+            var user = (await Authentication.GetAuthenticationStateAsync()).User;
+            await using var db = await DbFactory.CreateDbContextAsync();
+            await ClientAcceptanceBraBasis.RegisterAsync(db, user, title, version, location, reason, alreadyAdopted ? approvalReference : null);
+            await RefreshAsync();
+            message = "BRA basis registration recorded.";
+            version = location = reason = approvalReference = "";
+            alreadyAdopted = false;
+        }
+        catch (Exception ex) { error = ex.Message; }
+        finally { busy = false; }
+    }
+}

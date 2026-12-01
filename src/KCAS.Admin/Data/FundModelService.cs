@@ -109,17 +109,44 @@ public sealed class FundModelService(IDbContextFactory<ApplicationDbContext> fac
         await db.SaveChangesAsync();
     }
     public async Task<long> QueueAsync(int fundId, ModelScenario scenario, double cashValue, ClaimsPrincipal principal, bool force = false)
+        => await QueueCoreAsync(fundId, scenario, cashValue, null, principal, force);
+
+    public Task<long> QueuePublishedAsync(int fundId, ModelScenario scenario, long valuationId, ClaimsPrincipal principal)
+        => QueueCoreAsync(fundId, scenario, 0, valuationId, principal, false);
+
+    private async Task<long> QueueCoreAsync(int fundId, ModelScenario scenario, double cashValue, long? valuationId, ClaimsPrincipal principal, bool force)
     {
         await using var db = await factory.CreateDbContextAsync(); var actor = await Authorize(db, principal, true);
         var fund = await db.ModelFunds.SingleAsync(x => x.Id == fundId);
         if (fund.Archived) throw new ValidationException("Restore the archived fund before running models.");
         if (!double.IsFinite(cashValue) || cashValue < 0) throw new ValidationException("Cash cannot be negative.");
         var holdings = FundModelJson.Read<List<ModelHolding>>(fund.HoldingsJson);
+        FundValuationRecord? valuation = null;
+        if (valuationId is long id)
+        {
+            valuation = await FundValuationService.LoadAsync(db, fundId, id);
+            if (valuation.Currency != fund.Currency || valuation.Input.Positions.Any(p => p.Amount > 0 && p.Currency != fund.Currency))
+                throw new ValidationException("Published optimisation requires return series in the fund currency. Statement FX alone cannot convert historical returns.");
+            if (string.CompareOrdinal(scenario.End, valuation.Input.AsOf.ToString("yyyy-MM", CultureInfo.InvariantCulture)) > 0)
+                throw new ValidationException("The analysis end month must not be later than the selected valuation month.");
+            var previous = holdings.ToDictionary(h => h.Security, StringComparer.Ordinal);
+            holdings = valuation.Input.Positions.Where(p => p.Amount > 0).Select(p =>
+            {
+                var template = previous.GetValueOrDefault(p.Security);
+                return new ModelHolding { Security = p.Security, Value = (double)decimal.Round(p.Amount * p.Fx, 2, MidpointRounding.AwayFromZero),
+                    Minimum = template?.Minimum ?? 0, Maximum = template?.Maximum ?? .15, Included = template?.Included ?? true,
+                    From = template?.From, To = template?.To };
+            }).ToList();
+            cashValue = (double)valuation.Input.Cash;
+        }
         var keys = holdings.Select(x => x.Security).ToList();
         var securities = (await db.ModelSecurities.OrderBy(x => x.Key).ToListAsync()).Where(x => keys.Contains(x.Key)).ToList();
         if (securities.Count != keys.Count || keys.Count == 0) throw new ValidationException("Register all holdings and their price histories first.");
-        var input = FundModelJson.Write(new { version = "markowitz-1", name = fund.Name, currency = fund.Currency,
-            scenario, holdings, cashValue, securities = securities.Select(x => new { x.Key, x.Name, x.Currency, series = FundModelJson.Read<List<ModelObservation>>(x.SeriesJson) }) });
+        var series = securities.Select(x => new { x.Key, x.Name, x.Currency, series = FundModelJson.Read<List<ModelObservation>>(x.SeriesJson) });
+        var input = valuation is null
+            ? FundModelJson.Write(new { version = "markowitz-1", name = fund.Name, currency = fund.Currency, scenario, holdings, cashValue, securities = series })
+            : FundModelJson.Write(new { version = "markowitz-1", name = fund.Name, currency = fund.Currency, scenario, holdings, cashValue, securities = series,
+                publishedValuation = new { valuation.Id, valuation.Input.AsOf, valuation.Input.Source } });
         var hash = Hash(input);
         if (!force)
         {

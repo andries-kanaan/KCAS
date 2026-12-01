@@ -1,0 +1,194 @@
+@using System.ComponentModel.DataAnnotations
+@using System.Globalization
+@using System.Security.Claims
+@using KCAS.Admin.Data
+@using Microsoft.EntityFrameworkCore
+@inject FundValuationService Valuations
+@inject ILogger<FundValuationWorkspace> Logger
+
+@if (error is not null) { <div class="alert alert-danger" role="alert">@error</div> }
+@if (message is not null) { <div class="alert alert-success" role="status">@message</div> }
+
+@if (Fund.Id == 0)
+{
+    <p>Save the fund before recording valuations.</p>
+}
+else if (View == "Valuation history")
+{
+    <h2 class="h5">Published valuation history</h2>
+    @if (history.Length == 0) { <p>No published valuations.</p> }
+    else
+    {
+        <div class="table-responsive"><table class="table table-sm">
+            <thead><tr><th>Statement date</th><th>Revision</th><th>Statement total</th><th>Source</th><th>Published by</th><th>Published (UTC)</th></tr></thead>
+            <tbody>
+            @foreach (var r in history.OrderByDescending(r => r.Input.AsOf).ThenByDescending(r => r.Id))
+            {
+                <tr><th scope="row">@r.Input.AsOf.ToString("yyyy-MM-dd")</th><td>#@r.Id</td><td>@r.Currency @r.Input.StatementTotal.ToString("N2")</td>
+                    <td class="text-break">@r.Input.Source</td><td>@r.Actor</td><td>@r.PublishedUtc.ToString("yyyy-MM-dd HH:mm")</td></tr>
+            }
+            </tbody>
+        </table></div>
+    }
+}
+else if (View == "Performance & fees")
+{
+    <h2 class="h5">Published performance and fee references</h2>
+    @if (!Current.Any()) { <p>No published valuations.</p> }
+    else
+    {
+        <div class="table-responsive"><table class="table table-sm">
+            <thead><tr><th>Date</th><th>Net unit NAV</th><th>Monthly return</th><th>Contiguous NAV CAR</th><th>Reviewed CAR</th><th>Basis</th><th>Fee evidence</th></tr></thead>
+            <tbody>
+            @foreach (var r in Current)
+            {
+                var perf = performance.GetValueOrDefault(r.Id);
+                <tr><th scope="row">@r.Input.AsOf.ToString("yyyy-MM-dd")</th><td>@(r.Input.Nav?.ToString("N6") ?? "-")</td>
+                    <td>@Percent(perf?.MonthlyReturn)</td><td>@Percent(perf?.NavCar)</td>
+                    <td>@(r.Input.ForecastCar?.ToString("P2", CultureInfo.InvariantCulture) ?? "-")</td>
+                    <td>@r.Input.CarBasis</td><td class="text-break">@r.Input.FeeReference</td></tr>
+            }
+            </tbody>
+        </table></div>
+    }
+}
+else
+{
+    <h2 class="h5">Published holdings and cash</h2>
+    @if (Selected is { } r)
+    {
+        <label class="mb-2">Published date<select class="form-select" @bind="selectedId">
+            @foreach (var v in Current)
+            {
+                <option value="@v.Id">@v.Input.AsOf.ToString("yyyy-MM-dd") (#@v.Id)</option>
+            }
+        </select></label>
+        <div class="table-responsive"><table class="table table-sm">
+            <thead><tr><th>Security</th><th>Currency</th><th class="text-end">Statement amount</th><th class="text-end">FX</th><th class="text-end">Value (@r.Currency)</th></tr></thead>
+            <tbody>
+            @foreach (var p in r.Input.Positions)
+            {
+                <tr><th scope="row">@p.Security</th><td>@p.Currency</td><td class="text-end">@p.Amount.ToString("N2")</td>
+                    <td class="text-end">@p.Fx.ToString("0.######")</td><td class="text-end">@decimal.Round(p.Amount * p.Fx, 2, MidpointRounding.AwayFromZero).ToString("N2")</td></tr>
+            }
+            <tr><th scope="row" colspan="4">Cash</th><td class="text-end">@r.Input.Cash.ToString("N2")</td></tr>
+            <tr><th scope="row" colspan="4">Other net assets / liabilities</th><td class="text-end">@r.Input.OtherNetAssets.ToString("N2")</td></tr>
+            <tr class="table-active"><th scope="row" colspan="4">Statement total</th><td class="text-end">@r.Input.StatementTotal.ToString("N2")</td></tr>
+            </tbody>
+        </table></div>
+        <p class="text-break">@r.Input.Source</p>
+    }
+    else { <p>No published holdings. Research holdings are kept separately.</p> }
+
+    @if (CanManage)
+    {
+        <section class="work-area">
+            <h2 class="h5">Stage administrator valuation</h2>
+            <fieldset disabled="@busy">
+                <div class="row g-3">
+                    <label class="col-md-3">Statement date<input class="form-control" type="date" @bind="asOf" /></label>
+                    <label class="col-md-9">Statement reference<input class="form-control" maxlength="400" @bind="source" /></label>
+                    <label class="col-md-3">Cash (@Fund.Currency)<input class="form-control" type="number" step="any" @bind="cash" /></label>
+                    <label class="col-md-3">Other net assets / liabilities<input class="form-control" type="number" step="any" @bind="other" /></label>
+                    <label class="col-md-3">Statement total<input class="form-control" type="number" step="any" @bind="total" /></label>
+                    <label class="col-md-3">Net unit NAV<input class="form-control" type="number" step="any" @bind="nav" /></label>
+                    @if (FundValuationService.AumMapping(Fund.Name) is { } mapping && mapping.Currency == Fund.Currency)
+                    {
+                        <label class="col-md-3">Reviewed CAR (%)<input class="form-control" type="number" step="any" @bind="carPercent" /></label>
+                        <p class="col-md-9 mb-0 align-self-end">CAR basis: @mapping.Basis</p>
+                    }
+                    <label class="col-12">Fee and CAR evidence reference<input class="form-control" maxlength="400" @bind="feeReference" /></label>
+                    <label class="col-md-6">Holdings CSV<InputFile class="form-control" accept=".csv" OnChange="ReadFile" /></label>
+                    <label class="col-12">Holdings (Security,Currency,Amount,Fx)<textarea class="form-control font-monospace" rows="6" maxlength="50000" @bind="positions"></textarea></label>
+                </div>
+                <button type="button" class="btn btn-primary mt-3" @onclick="Preview">Preview valuation</button>
+            </fieldset>
+            @if (review is not null)
+            {
+                <p class="mt-3">Holdings @review.Holdings.ToString("N2") @Fund.Currency. Difference to statement @review.Difference.ToString("N2") @Fund.Currency.</p>
+                @foreach (var note in review.Notes) { <p>@note</p> }
+                @foreach (var blocker in review.Blockers) { <div class="alert alert-warning">@blocker</div> }
+                <button type="button" class="btn btn-outline-primary" disabled="@(busy || review.Blockers.Length > 0)" @onclick="Publish">Publish reviewed valuation</button>
+            }
+        </section>
+    }
+}
+
+@code {
+    [Parameter, EditorRequired] public ModelFund Fund { get; set; } = null!;
+    [Parameter, EditorRequired] public string View { get; set; } = "";
+    [Parameter, EditorRequired] public ClaimsPrincipal Actor { get; set; } = null!;
+    [Parameter] public bool CanManage { get; set; }
+    [Parameter] public EventCallback OnPublished { get; set; }
+
+    private FundValuationRecord[] history = [];
+    private Dictionary<long, FundValuationPerformance> performance = [];
+    private int loadedFund = -1;
+    private long selectedId;
+    private DateOnly asOf = DateOnly.FromDateTime(DateTime.Today);
+    private decimal cash, other, total;
+    private decimal? nav;
+    private double? carPercent;
+    private string source = "", feeReference = "", positions = "Security,Currency,Amount,Fx";
+    private FundValuationReview? review;
+    private string? error, message;
+    private bool busy;
+    private IEnumerable<FundValuationRecord> Current => history.GroupBy(r => r.Input.AsOf).Select(g => g.MaxBy(r => r.Id)!).OrderByDescending(r => r.Input.AsOf);
+    private FundValuationRecord? Selected => Current.FirstOrDefault(r => r.Id == selectedId) ?? Current.FirstOrDefault();
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (loadedFund == Fund.Id) return;
+        if (Fund.Id > 0) await Work(Load);
+        loadedFund = Fund.Id;
+    }
+
+    private async Task Load()
+    {
+        history = await Valuations.HistoryAsync(Fund.Id, Actor);
+        performance = FundValuationService.Performance(history).ToDictionary(x => x.Record.Id);
+        selectedId = Current.FirstOrDefault()?.Id ?? 0;
+    }
+
+    private Task ReadFile(InputFileChangeEventArgs e) => Work(async () =>
+    {
+        using var reader = new StreamReader(e.File.OpenReadStream(50_000));
+        positions = await reader.ReadToEndAsync();
+        review = null;
+    });
+
+    private FundValuationInput Input() => new(asOf, source.Trim(), cash, other, total, nav, carPercent / 100,
+        FundValuationService.AumMapping(Fund.Name)?.Basis ?? "", feeReference.Trim(), FundValuationService.ParsePositions(positions));
+
+    private Task Preview() => Work(async () =>
+    {
+        review = null;
+        review = await Valuations.ReviewAsync(Fund.Id, Input(), Actor);
+    });
+
+    private Task Publish() => Work(async () =>
+    {
+        if (review is null) return;
+        var id = await Valuations.PublishAsync(Fund.Id, Input(), review.Stamp, Actor);
+        review = null;
+        message = $"Published valuation #{id}.";
+        await Load();
+        await OnPublished.InvokeAsync();
+    });
+
+    private async Task Work(Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        error = message = null;
+        try { await action(); }
+        catch (ValidationException ex) { error = ex.Message; }
+        catch (DbUpdateConcurrencyException) { error = "The fund changed. Preview the valuation again."; }
+        catch (UnauthorizedAccessException) { error = "You do not have permission for this action."; }
+        catch (IOException) { error = "Could not read the holdings file (maximum 50 KB)."; }
+        catch (Exception ex) { Logger.LogError(ex, "Fund valuation action failed"); error = "Could not complete the valuation action."; }
+        finally { busy = false; }
+    }
+
+    private static string Percent(double? value) => value?.ToString("P2", CultureInfo.InvariantCulture) ?? "-";
+}

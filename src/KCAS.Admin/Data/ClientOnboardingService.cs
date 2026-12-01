@@ -110,6 +110,7 @@ public sealed class ClientOnboardingService(IDbContextFactory<ApplicationDbConte
             if (request.Status is not ("AwaitingCodex" or "ResultsRecorded")) throw new ValidationException("Request a current review before validating results.");
             if (request.MaterialHash != model.MaterialHash) throw new ValidationException("The client or requested scope changed. Request a fresh Codex review.");
             if (!model.IsReady) throw new ValidationException(string.Join(" ", model.IntakeBlockers.Concat(model.CheckBlockers)));
+            if (model.BraRiskBlocker is { } braBlocker) throw new ValidationException(braBlocker);
             request.Status = "ResultsRecorded";
             request.CompletedAtUtc = DateTime.UtcNow;
             request.CompletedContentHash = model.ContentHash;
@@ -133,6 +134,7 @@ public sealed class ClientOnboardingService(IDbContextFactory<ApplicationDbConte
             if (decision == "Accepted")
             {
                 if (!model.IsReady) throw new ValidationException(string.Join(" ", model.IntakeBlockers.Concat(model.CheckBlockers)));
+                if (model.BraRiskBlocker is { } braBlocker) throw new ValidationException(braBlocker);
                 if (model.Request is { Status: "AwaitingCodex" }) throw new ValidationException("Validate the recorded check results before KI acceptance.");
                 if (model.Request is { Status: "ResultsRecorded" } completed && completed.CompletedContentHash != model.ContentHash)
                     throw new ValidationException("The check results changed after validation. Validate the current results before KI acceptance.");
@@ -333,6 +335,16 @@ public sealed class ClientOnboardingService(IDbContextFactory<ApplicationDbConte
         if (model.BraRiskReport is { } braReport)
             model.ContentHash = Hash(new { model.ChecksContentHash, braReport.Id, braReport.ContentJson, braReport.BraReference,
                 braReport.MethodVersion, braReport.SourceContentHash, braReport.ImportPackageId, braReport.PerformedBy, braReport.RecordedAtUtc });
+        (model.BraGateConfigured, model.BraBasis) = await ClientAcceptanceBraBasis.LoadAsync(db);
+        if (client.RequiresClientAcceptance && !model.IsAccepted && model.BraGateConfigured)
+        {
+            model.BraRiskBlocker = model.BraBasis is null
+                ? "Register a current controlled BRA basis before accepting this relationship."
+                : model.BraRiskReport is { ImportPackageId: null } latest &&
+                  latest.SourceContentHash == model.ChecksContentHash && latest.ReadContent().Basis == model.BraBasis
+                    ? null
+                    : "Record or refresh the ML / TF / PF report for the current checks and controlled BRA before KI acceptance.";
+        }
         model.ImportedReview = await ClientOnboardingTransfer.LoadReceiptAsync(db, clientId);
         return model;
     }
@@ -347,7 +359,8 @@ public sealed class ClientOnboardingService(IDbContextFactory<ApplicationDbConte
         "For each subject, retain the actual search queries, engine, checked source URLs/titles, source dates where available, actual check date/time, identity comparison, findings and coverage limitations. Record separate PepPip and AdverseInformation results with Codex attribution: no relevant finding in the sources searched is not proof that no exposure exists. Unresolved namesakes, inaccessible sources or unavailable live search remain explicitly outstanding, not a fabricated clear result. Preserve valid earlier reviews as history and do not re-date them as fresh searches. Present material findings and applicable enhanced measures to the KI; do not make the KI decision.\n" +
         "Sanctions/TFS is a separate check against the current applicable official FIC/UN list and recorded version, not a general web-search substitute.\n" +
         "Preserve an existing client's lifecycle, supported reviews and history; distinguish historical relationship evidence from a new client instruction.\n" +
-        "Prepare a separate BRA-linked ML/TF/PF proposal where supported: same scenario before and after controls, likelihood and impact 1-3 with reasons, actual mitigating evidence and limitations. Use ClientBraRiskReportService; do not automatically lower risk or replace the formal client rating. A missing proposal is not a fabricated clearance.\n" +
+        "Prepare the separate BRA-linked ML/TF/PF report: same scenario before and after controls, likelihood and impact 1-3 with reasons, actual mitigating evidence and limitations. Use ClientBraRiskReportService; do not automatically lower risk or replace the formal client rating. A missing or stale report prevents KI acceptance when a controlled basis is configured.\n" +
+        (model.BraBasis is { } basis ? $"Controlled BRA basis: {basis.Label}; document record {basis.DocumentId}; source: {basis.Location}. Use the current basis from the loaded report model.\n" : "") +
         string.Join("\n", model.Evidence.ScreeningSubjects.Select(x => $"Screen: {x.Label}.")) + "\n" +
         "Preparation gaps:\n" + string.Join("\n", model.IntakeBlockers) + "\nCheck gaps:\n" + string.Join("\n", model.CheckBlockers) + "\n" +
         "Save actual findings, evidence links, Codex performer, sources/list versions, actual date/time and limitations through authorised KCAS services. Refresh the scoped request if preparation reveals a material service/party change. Validate recorded results in the onboarding page and prepare the substantive KI summary. Report only remaining unsupported facts or decisions. The authorised KI records acceptance; do not impersonate that decision.";
@@ -358,7 +371,7 @@ public sealed class ClientOnboardingService(IDbContextFactory<ApplicationDbConte
             model.Profile.DisclosureDeliveredAtUtc, model.Profile.DisclosureDeliveryReference, model.Profile.EnhancedMeasures },
         model.MaterialHash, model.ContentHash,
         Assessment = model.Assessment is null ? null : new { model.Assessment.Id, model.Assessment.FinalRating, model.Assessment.RequiresEdd, model.Assessment.Narrative, Responses = model.Assessment.Responses.Select(x => new { x.RiskFactorDefinitionId, x.Explanation, x.ClientEvidenceItemId, x.ConfirmedBy, x.ConfirmedAtUtc }) },
-        model.BraRiskReport, model.Evidence.Requirements, model.Evidence.ScreeningSubjects, model.Evidence.EvidenceItems, model.CheckBlockers, model.IntakeBlockers }, Json);
+        model.BraRiskReport, model.BraRiskBlocker, model.Evidence.Requirements, model.Evidence.ScreeningSubjects, model.Evidence.EvidenceItems, model.CheckBlockers, model.IntakeBlockers }, Json);
     private static string Hash(object value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(value, FingerprintJson))));
     // MySQL datetime(6) has no timezone and stores microseconds; both sides must hash identically.
     private sealed class DatabaseTimestampConverter : JsonConverter<DateTime>

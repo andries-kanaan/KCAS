@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Security.Claims;
 using System.Text.Json;
 using KCAS.Admin.Data;
 using KCAS.Admin.Security;
@@ -24,6 +25,78 @@ public sealed class ClientBraRiskReportServiceTests(KcasWebApplicationFactory fa
         Assert.Null(ClientBraRiskMethod.Score(0, impact));
         Assert.Null(ClientBraRiskMethod.Score(likelihood, 4));
         Assert.Equal("Not assessed", ClientBraRiskMethod.Rating(5));
+    }
+
+    [Fact]
+    public async Task Controlled_draft_gates_new_decisions_without_reopening_accepted_clients()
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var actor = await ClientOnboardingServiceTests.ActorAsync(scope, KcasRoles.Administrator, KcasRoles.ComplianceAdministrator);
+        var ki = await ClientOnboardingServiceTests.ActorAsync(scope, KcasRoles.Advisor);
+        var onboarding = scope.ServiceProvider.GetRequiredService<ClientOnboardingService>();
+        var reports = scope.ServiceProvider.GetRequiredService<ClientBraRiskReportService>();
+        var approvedBeforeRollout = await ClientOnboardingServiceTests.ReadyAsync(scope, actor);
+        var prospect = await ClientOnboardingServiceTests.ReadyAsync(scope, actor);
+        var assignment = new GovernanceRoleAssignment { RoleType = "Key Individual", PersonName = "Synthetic KI", Email = ki.Identity!.Name, IsActive = true };
+        db.GovernanceRoleAssignments.Add(assignment);
+        await db.SaveChangesAsync();
+        await onboarding.DecideAsync(approvedBeforeRollout, (await onboarding.LoadAsync(approvedBeforeRollout, ki)).ContentHash,
+            "Accepted", "Accepted before the new control.", ki);
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => ClientAcceptanceBraBasis.RegisterAsync(db, ki,
+            "Synthetic BRA", "Draft 1", "Synthetic BRA 1.docx", "KI has no document management permission."));
+        var draftId = await ClientAcceptanceBraBasis.RegisterAsync(db, actor, "Synthetic BRA", "Draft 1",
+            "Synthetic BRA 1.docx", "Register the draft without an adoption decision.");
+        int? approvedId = null;
+        try
+        {
+            Assert.True((await onboarding.LoadAsync(approvedBeforeRollout, ki)).IsAccepted);
+            var open = await onboarding.LoadAsync(prospect, ki);
+            Assert.True(open.IsReady);
+            Assert.False(open.IsDecisionReady);
+            Assert.Contains("ML / TF / PF", (await Assert.ThrowsAsync<ValidationException>(() =>
+                onboarding.DecideAsync(prospect, open.ContentHash, "Accepted", "Missing report.", ki))).Message);
+            await onboarding.RequestCodexAsync(prospect, "Verify real facts in the test fixture.", actor);
+            await Assert.ThrowsAsync<ValidationException>(() => onboarding.ValidateRecordedResultsAsync(prospect, actor));
+
+            var edit = Edit(await reports.LoadAsync(prospect, actor));
+            var ml = edit.Content.Scenarios[0];
+            ml.ResidualLikelihood = ml.InherentLikelihood;
+            ml.ResidualLikelihoodReason = "The evidence does not justify a reduction in likelihood.";
+            await reports.RecordAsync(prospect, edit, "Record justified unchanged exposure.", actor);
+            var draftReport = await reports.LoadAsync(prospect, actor);
+            Assert.True(draftReport.Report!.ReadContent().Basis!.IsDraft);
+            Assert.Equal(6, draftReport.Report.ReadContent().Scenarios[0].ResidualScore);
+            await onboarding.ValidateRecordedResultsAsync(prospect, actor);
+
+            approvedId = await ClientAcceptanceBraBasis.RegisterAsync(db, actor, "Synthetic BRA", "Approved 2",
+                "Synthetic BRA 2.pdf", "Record an already adopted synthetic version.", "Synthetic trustee resolution 2");
+            var rerating = await reports.LoadAsync(prospect, actor);
+            Assert.False(rerating.IsCurrent);
+            Assert.NotNull(rerating.ClientReview.BraRiskBlocker);
+            await Assert.ThrowsAsync<ValidationException>(() => reports.RecordAsync(prospect, edit, "Old basis.", actor));
+            await reports.RecordAsync(prospect, Edit(rerating), "Record under the new controlled basis.", actor);
+            var ready = await onboarding.LoadAsync(prospect, ki);
+            await Assert.ThrowsAsync<ValidationException>(() =>
+                onboarding.DecideAsync(prospect, ready.ContentHash, "Accepted", "Old validation.", ki));
+            await onboarding.ValidateRecordedResultsAsync(prospect, actor);
+            ready = await onboarding.LoadAsync(prospect, ki);
+            await onboarding.DecideAsync(prospect, ready.ContentHash, "Accepted", "Supported KI decision.", ki);
+            Assert.True((await onboarding.LoadAsync(prospect, ki)).IsAccepted);
+            Assert.True((await onboarding.LoadAsync(approvedBeforeRollout, ki)).IsAccepted);
+            var accepted = await db.ClientAcceptanceDecisions.AsNoTracking().SingleAsync(x => x.ClientId == prospect);
+            Assert.Contains("Approved 2", accepted.SnapshotJson);
+
+            await onboarding.StartFreshReviewAsync(approvedBeforeRollout, "Material change to an existing relationship.", actor);
+            Assert.NotNull((await onboarding.LoadAsync(approvedBeforeRollout, ki)).BraRiskBlocker);
+        }
+        finally
+        {
+            db.ControlledDocuments.RemoveRange(await db.ControlledDocuments
+                .Where(x => x.Id == draftId || x.Id == approvedId).ToListAsync());
+            await db.SaveChangesAsync();
+        }
     }
 
     [Fact]
@@ -167,6 +240,7 @@ public sealed class ClientBraRiskReportServiceTests(KcasWebApplicationFactory fa
     {
         var evidenceId = model.ClientReview.Evidence.EvidenceItems.First(x => x.EvidenceType == "Identity").Id;
         return new() { PreviousReportId = model.History.FirstOrDefault()?.Id, SourceContentHash = model.ClientReview.ChecksContentHash,
+            ExpectedBasis = model.ClientReview.BraBasis,
             BraReference = "Synthetic BRA v1, method section 3; proposed client linkage.", PerformedBy = "Codex",
             Content = new() { Scope = "Synthetic existing client scenario.", Limitations = "Synthetic controlled test evidence only.",
                 Scenarios = ClientBraRiskMethod.RiskTypes.Select(type => new ClientBraRiskScenario {

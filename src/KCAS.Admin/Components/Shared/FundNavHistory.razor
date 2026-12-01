@@ -1,0 +1,70 @@
+@using System.Globalization
+@using System.Security.Claims
+@using KCAS.Admin.Data
+@inject FundNavHistoryService History
+@inject ILogger<FundNavHistory> Logger
+
+@if (loading)
+{
+    <p role="status">Loading growth history...</p>
+}
+else if (failed)
+{
+    <p class="alert alert-warning" role="alert">Growth history could not be loaded.</p>
+}
+else if (record is { } data)
+{
+    <div class="d-flex flex-wrap align-items-end justify-content-between gap-3 mb-3">
+        <div><h2 class="h5 mb-1">Monthly fund growth</h2>
+            <p class="text-muted mb-0">@data.Rows.First().Point.AsOf.ToString("MMM yyyy") to @data.Rows.Last().Point.AsOf.ToString("MMM yyyy")</p></div>
+        <label>Year<select class="form-select" @bind="year">
+            <option value="0">All years</option>
+            @foreach (var y in data.Rows.Select(r => r.Point.AsOf.Year).Distinct().Reverse())
+            { <option value="@y">@y</option> }
+        </select></label>
+    </div>
+    <div class="table-responsive"><table class="table table-sm align-middle">
+        <thead><tr><th>Month</th><th>Source date</th><th>Series</th><th class="text-end">Unit NAV / index</th><th class="text-end">Monthly return</th><th class="text-end">CAR</th><th>Source</th></tr></thead>
+        <tbody>
+        @foreach (var row in data.Rows.Where(r => year == 0 || r.Point.AsOf.Year == year).Reverse())
+        {
+            <tr><th scope="row">@row.Point.AsOf.ToString("MMM yyyy")</th><td>@row.Point.AsOf.ToString("yyyy-MM-dd")</td>
+                <td>@row.Point.Basis @if (!row.MonthlyClose) { <small class="text-muted">(additional observation)</small> }</td>
+                <td class="text-end">@row.Point.Nav.ToString("N8")</td><td class="text-end">@Percent(row.Return)</td>
+                <td class="text-end">@Percent(row.Car)</td><td class="text-break">@row.Point.Source</td></tr>
+        }
+        </tbody>
+    </table></div>
+}
+else
+{
+    @ChildContent
+}
+
+@code {
+    [Parameter, EditorRequired] public int FundId { get; set; }
+    [Parameter, EditorRequired] public ClaimsPrincipal Actor { get; set; } = null!;
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+    private FundNavHistoryRecord? record;
+    private bool loading, failed;
+    private int year;
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (FundId == 0) return;
+        loading = true;
+        try
+        {
+            record = await History.LoadAsync(FundId, Actor);
+            year = record?.Rows.LastOrDefault()?.Point.AsOf.Year ?? 0;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Could not load NAV history for fund {FundId}", FundId);
+            failed = true;
+        }
+        finally { loading = false; }
+    }
+
+    private static string Percent(decimal? value) => value?.ToString("P2", CultureInfo.CurrentCulture) ?? "-";
+}
