@@ -53,6 +53,30 @@ public static class FundModelPresentation
         var open = totalReturn ? prior?.TotalReturnIndex : prior?.Price;
         return close is > 0 && open is > 0 ? close / open - 1 : null;
     }
+    public static double? YearToDateReturn(IEnumerable<ModelObservation> observations, string month, bool totalReturn)
+    {
+        if (!DateTime.TryParseExact(month, "yyyy-MM", CultureInfo.InvariantCulture, DateTimeStyles.None, out var end) || end.Year == 1)
+            return null;
+
+        var start = new DateTime(end.Year - 1, 12, 1);
+        var from = start.ToString("yyyy-MM", CultureInfo.InvariantCulture);
+        var rows = observations.Where(x => string.CompareOrdinal(x.Month, from) >= 0 && string.CompareOrdinal(x.Month, month) <= 0)
+            .OrderBy(x => x.Month, StringComparer.Ordinal).ToArray();
+        if (rows.Length != end.Month + 1) return null;
+
+        double opening = 0, closing = 0;
+        for (var i = 0; i < rows.Length; i++)
+        {
+            if (rows[i].Month != start.AddMonths(i).ToString("yyyy-MM", CultureInfo.InvariantCulture)) return null;
+            var level = totalReturn ? rows[i].TotalReturnIndex : rows[i].Price;
+            if (level is not > 0 || !double.IsFinite(level.Value)) return null;
+            if (i == 0) opening = level.Value;
+            closing = level.Value;
+        }
+
+        var growth = closing / opening - 1;
+        return double.IsFinite(growth) ? growth : null;
+    }
     public static (double Minimum, double Maximum, double Step) Axis(IEnumerable<double> values, bool nonnegative = false)
     {
         var points = values.Where(double.IsFinite).Append(0).ToArray();

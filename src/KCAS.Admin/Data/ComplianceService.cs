@@ -168,6 +168,9 @@ public sealed class ComplianceService(ApplicationDbContext db)
         else
         {
             document = await db.ControlledDocuments.SingleAsync(document => document.Id == model.Id.Value);
+            if (document.DocumentType == ClientAcceptanceBraBasis.DocumentType &&
+                !string.Equals(model.DocumentType?.Trim(), ClientAcceptanceBraBasis.DocumentType, StringComparison.OrdinalIgnoreCase))
+                throw new ValidationException("Retire the controlled acceptance BRA through its status; do not change its document type.");
             oldJson = Snapshot(document);
             action = "Updated";
         }

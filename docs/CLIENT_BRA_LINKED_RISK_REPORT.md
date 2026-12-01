@@ -8,11 +8,9 @@ This is a separate **proposed client linkage**, not a replacement for the curren
 client methodology, an amendment to a signed BRA/RMCP, or a KI acceptance.
 The formal client rating and mandatory enhanced-measure rules remain unchanged.
 
-The controlling calculation reference for this implementation is **Kanaan
-Business Risk Assessment 2026 - working revision 1.5 practical risk scenarios**,
-section 3 and the relevant section 4 scenarios. The latest working RMCP is
-revision 1.9, particularly client risk/acceptance and monitoring. These working
-documents must not be described as newly approved policies.
+The implementation uses section 3 and the relevant section 4 scenarios of the
+registered business risk assessment (BRA). The current working pack for the
+inspection is BRA 1.6 / RMCP 1.13. Working documents are not approved policies.
 
 FIC Guidance Note 7B, paragraphs 13-15, distinguishes likelihood/impact and
 inherent risk before controls from residual risk after implemented controls.
@@ -62,6 +60,40 @@ the number of completed checks. The manual alternative records its actual user.
   the KI decision snapshot and requires revalidation of a previously validated
   handoff; it does not fabricate acceptance or restart the client's lifecycle.
 - Printing uses the read-only report, including its proposed status and limits.
+
+## KI Acceptance Gate
+
+- Go to **Compliance > Business risk assessment > Client acceptance BRA basis**.
+  A Compliance manager registers the exact working version and document
+  location. Once the replacement has actually been adopted, an authorised
+  Compliance approver with management permission can register that approved
+  version and the existing signed resolution reference. This does not itself
+  approve or activate the institutional BRA.
+- The latest registered eligible approved version takes precedence. A registered
+  working draft is used only when no approved acceptance basis is configured and
+  is explicitly labelled on the report and KI page. Register a new version when
+  the document changes instead of replacing the file silently at the same path.
+  The report freezes the controlled document identity and status at recording.
+- After registration, pending new relationships and existing relationships that
+  enter a fresh acceptance review require a current, locally recorded report
+  for this basis before validation and acceptance. The formal client rating
+  remains separate. Neither a report in progress nor an unchanged risk score is
+  treated as a failing screening result. Prior valid KI decisions aren't
+  reopened simply by registering a basis or adopting a successor.
+- A material change to an accepted case invalidates the earlier acceptance
+  through the existing scope checks. For legacy relationships not previously
+  routed through acceptance, staff use **Client acceptance > Start acceptance
+  review** when a material change is identified. This does not bulk reopen
+  legacy relationships.
+- For a Codex review, set `ExpectedBasis` to the exact `ClientReview.BraBasis`
+  obtained from the just-loaded `ClientBraRiskModel`. Report recording and KI
+  acceptance recheck the current basis and evidence. Refresh the report, then
+  validate it with the other recorded results before KI review. Transferred
+  reports remain source history until reconfirmed against the receiving basis.
+- No migration or customer backfill is required. Registration is per environment;
+  the existing signed-final programme transfer is not a transfer of this draft
+  setting. An environment without a registered basis displays that the gate is
+  not active.
 
 ## Transfers and Deployment
 

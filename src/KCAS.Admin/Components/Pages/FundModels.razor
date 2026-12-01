@@ -8,6 +8,7 @@
 @using System.Globalization
 @using KCAS.Admin.Data
 @inject FundModelService Models
+@inject FundValuationService Valuations
 @inject AuthenticationStateProvider Authentication
 @inject NavigationManager Navigation
 @inject IJSRuntime JS
@@ -37,6 +38,20 @@ else
         </tbody></table></div>
         <button class="btn btn-outline-secondary" @onclick="() => holdings.Add(new())">Add holding</button> <button class="btn btn-primary" @onclick="Save">Save fund</button>
         </fieldset>
+    }
+    else if (tab is "Holdings & cash" or "Valuation history" or "Performance & fees")
+    {
+        <FundValuationWorkspace @key="fund.Id" Fund="@fund" View="@tab" Actor="@user" CanManage="@canManage" OnPublished="AfterPublished" />
+    }
+    else if (tab == "Growth history")
+    {
+        <FundNavHistory @key="fund.Id" FundId="@fund.Id" Actor="@user">
+            <FundWrapHistory Fund="@fund" Actor="@user" Securities="@securities" />
+        </FundNavHistory>
+    }
+    else if (tab == "Wrap allocations")
+    {
+        <FundWrapWorkspace @key="fund.Id" Fund="@fund" Actor="@user" CanManage="@canManage" OnSaved="ReloadFundRevision" />
     }
     else if (tab == "Security returns")
     {
@@ -73,6 +88,19 @@ else
     else if (tab == "Results")
     {
         @if(canManage) { <button class="btn btn-primary" disabled="@(busy || fund.Id == 0)" @onclick="Run">Run @scenario.Name</button> }
+        @if (canManage && published.Length > 0)
+        {
+            <div class="d-flex flex-wrap align-items-end gap-2 my-2">
+                <label>Published valuation<select class="form-select" @bind="valuationId">
+                    <option value="0">Select date and revision</option>
+                    @foreach (var record in published)
+                    {
+                        <option value="@record.Id">@record.Input.AsOf.ToString("yyyy-MM-dd") (#@record.Id)</option>
+                    }
+                </select></label>
+                <button type="button" class="btn btn-outline-primary" disabled="@(busy || valuationId == 0)" @onclick="RunPublished">Run using published valuation</button>
+            </div>
+        }
         <button class="btn btn-outline-secondary ms-2" @onclick="RefreshRuns">Refresh results</button>
         <table class="table mt-3"><thead><tr><th>Run</th><th>Created</th><th>Status</th><th>Progress</th><th></th></tr></thead><tbody>@foreach(var r in runs) { <tr><td><button class="btn btn-link" @onclick="() => selected = r">#@r.Id</button></td><td>@r.CreatedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm")</td><td>@r.State</td><td>@r.Progress</td><td>@if(canManage && r.State is "Queued" or "Running") { <button class="btn btn-sm btn-outline-danger" @onclick="() => Cancel(r.Id)">Cancel</button> } @if(canManage && FundModelService.CanDeleteRun(r.State)) { <FundModelDeleteButton Title="@($"Delete run #{r.Id}")" Explanation="Remove this run from Results? Its audit record is retained. Securities, prices and scenarios are not affected." Disabled="@busy" OnConfirm="() => DeleteRun(r.Id)" /> }</td></tr> }</tbody></table>
         @if(selected?.State == "Complete") { <FundModelResult Run="selected" /> }
@@ -82,7 +110,9 @@ else
 @code {
     [Parameter] public int? Id { get; set; }
     private ClaimsPrincipal user = new(); private bool canManage, busy, failed, revisePrices;
-    private string? message; private string savedScenarioName=""; private string tab="Results"; private string[] tabs=["Holdings","Prices","Security returns","Assumptions","Results"];
+    private string? message; private string savedScenarioName=""; private string tab="Results";
+    private string[] tabs=["Holdings & cash","Valuation history","Performance & fees","Growth history","Wrap allocations","Security returns","Prices","Holdings","Assumptions","Results"];
+    private FundValuationRecord[] published=[]; private long valuationId;
     private List<ModelFund> funds=[]; private ModelFund? fund; private List<ModelHolding> holdings=[];
     private List<ModelSecurity> securities=[]; private ModelSecurity security=new(); private List<ModelObservation> preview=[]; private string historyKey="";
     private List<ModelScenario> scenarios=[]; private ModelScenario scenario=new(); private List<ModelRun> runs=[]; private ModelRun? selected; private double cash;
@@ -94,10 +124,11 @@ else
         await Attempt(async()=> { funds=await Models.ListAsync(user); securities=await Models.SecuritiesAsync(user);
         fund=Id.HasValue?await Models.LoadAsync(Id.Value,user):null;
         if(fund is not null) { cash=fund.CashValue;holdings=FundModelJson.Read<List<ModelHolding>>(fund.HoldingsJson);scenarios=FundModelJson.Read<List<ModelScenario>>(fund.ScenariosJson);scenario=FundModelJson.Read<ModelScenario>(FundModelJson.Write(scenarios.FirstOrDefault()??new()));savedScenarioName=scenarios.FirstOrDefault()?.Name??"";await RefreshRuns(); } });
+        if (!failed) await Attempt(ReloadPublished);
         timer ??= Poll();
     }
     private async Task Poll() { try { using var t=new PeriodicTimer(TimeSpan.FromSeconds(3));while(await t.WaitForNextTickAsync(timerStop.Token)) { if(runs.Any(x=>x.State is "Running" or "Queued")) await InvokeAsync(async()=>{await RefreshRuns();StateHasChanged();}); } } catch(OperationCanceledException){} }
-    private void NewFund() { fund=new();holdings=[];scenarios=[];runs=[];selected=null;cash=0;scenario=new();savedScenarioName="";tab="Holdings";message=null; }
+    private void NewFund() { fund=new();holdings=[];scenarios=[];runs=[];selected=null;cash=0;scenario=new();savedScenarioName="";tab="Holdings";message=null;published=[];valuationId=0; }
     private static double Number(ChangeEventArgs e)=>double.Parse(e.Value?.ToString()??"0",CultureInfo.InvariantCulture);
     private async Task Attempt(Func<Task> action) { busy=true;message=null;failed=false;try { await action(); } catch(Exception ex) {message=ex.Message;failed=true;} finally {busy=false;} }
     private async Task SaveCore() { if(fund is null)return;fund.CashValue=cash;fund.HoldingsJson=FundModelJson.Write(holdings);fund.ScenariosJson=FundModelJson.Write(scenarios);var id=await Models.SaveAsync(fund,user);fund=await Models.LoadAsync(id,user); }
@@ -118,10 +149,31 @@ else
     private void SetHistorySecurity(string key) { historyKey=key; }
     private void EditSecurity(ModelSecurity s) { security=new(){Key=s.Key,Name=s.Name,Currency=s.Currency,ProviderSymbol=s.ProviderSymbol};preview=[];revisePrices=false;tab="Prices";message=$"Editing {s.Name} ({s.Key}).";failed=false; }
     private async Task ReloadSecurities() { securities = await Models.SecuritiesAsync(user); }
+    private async Task ReloadFundRevision()
+    {
+        if (fund is null) return;
+        var latest = await Models.LoadAsync(fund.Id, user);
+        if (fund.HoldingsJson != latest.HoldingsJson || fund.ScenariosJson != latest.ScenariosJson ||
+            fund.CashValue != latest.CashValue || fund.Name != latest.Name || fund.Currency != latest.Currency ||
+            fund.Archived != latest.Archived) return;
+        fund.Revision = latest.Revision;
+        fund.UpdatedUtc = latest.UpdatedUtc;
+    }
     private void RemoveHolding(ModelHolding h) { holdings.Remove(h); message="Holding removed from the draft. Save fund to keep this change. Shared prices and completed runs are unchanged."; failed=false; }
     private Task ReadPrices(InputFileChangeEventArgs e)=>Attempt(async()=>{using var stream=e.File.OpenReadStream(10*1024*1024);using var buffer=new MemoryStream();await stream.CopyToAsync(buffer);preview=FundModelPriceReader.Read(buffer.ToArray(),e.File.Name);});
     private Task ImportPrices()=>Attempt(async()=>{await Models.ImportPricesAsync(security.Key,preview,revisePrices,user);securities=await Models.SecuritiesAsync(user);preview=[];message="Price observations saved with source history.";});
     private Task Run()=>Attempt(async()=>{await SaveCore();var id=await Models.QueueAsync(fund!.Id,scenario,cash,user);await RefreshRuns();selected=runs.First(x=>x.Id==id);message=$"Run #{id}: {selected.State}.";});
+    private Task RunPublished()=>Attempt(async()=>{var id=await Models.QueuePublishedAsync(fund!.Id,scenario,valuationId,user);await RefreshRuns();selected=runs.First(x=>x.Id==id);message=$"Run #{id}: {selected.State}.";});
+    private async Task ReloadPublished()
+    {
+        published = fund?.Id > 0 ? await Valuations.HistoryAsync(fund.Id, user) : [];
+        if (!published.Any(x => x.Id == valuationId)) valuationId = 0;
+    }
+    private async Task AfterPublished()
+    {
+        if (fund is not null) fund = await Models.LoadAsync(fund.Id, user);
+        await ReloadPublished();
+    }
     private async Task RefreshRuns() { if(fund?.Id>0) {runs=await Models.RunsAsync(fund.Id,user);selected=runs.FirstOrDefault(x=>x.Id==selected?.Id)??runs.FirstOrDefault();} }
     private Task Cancel(long id)=>Attempt(async()=>{await Models.CancelAsync(id,user);await RefreshRuns();});
     public async ValueTask DisposeAsync() {timerStop.Cancel();if(timer is not null)await timer;timerStop.Dispose();}

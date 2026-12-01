@@ -14,6 +14,7 @@ Version 1 uses the reviewed workbook *Kanaan AUM and business projection - separ
 - Projected client support enters the investment balances as deposits and is also a company expense. **Client support** lists eligible scope balances, withdrawal rates and stopping decisions by month. Row numbers refer to the source workbook's **Client support** sheet; names are not copied.
 - The SA performance fee is a planning estimate, not the client-anniversary claim calculation. It responds to changes in the relevant SA CARs. Mortality is an expected-value adjustment limited to evidenced eligibility in the snapshot, not an individual death forecast.
 - The workbook used for the first snapshot is dated 8 October 2026. A fresher snapshot requires review of both operational balances and assumptions; an Excel refresh or a CAR edit is not a substitute for that review.
+- In **Inputs**, an administrator can review and publish the Equity Offshore and Global SA defaults from their published fund workspace records. This does not roll the opening portfolio or time-dependent business assumptions forward. See [Fund workspace pilot](FUND_WORKSPACE_PILOT.md).
 
 ## Preparing a snapshot
 

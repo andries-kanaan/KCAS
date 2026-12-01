@@ -77,6 +77,77 @@ public class FundModelTests
         Assert.Null(FundModelPresentation.MonthlyReturn(rows,"2026-03",false));
         Assert.Null(FundModelPresentation.MonthlyReturn(rows,"2026-03",true));
     }
+    [Theory]
+    [InlineData(false, .32)]
+    [InlineData(true, .50)]
+    public async Task SecurityReturnsShowsYtdOnTheSelectedBasis(bool totalReturn, double expected)
+    {
+        var rows = new[]
+        {
+            new ModelObservation { Month = "2026-02", Price = 132, TotalReturnIndex = 300 },
+            new ModelObservation { Month = "2025-12", Price = 100, TotalReturnIndex = 200 },
+            new ModelObservation { Month = "2026-01", Price = 110, TotalReturnIndex = 250 },
+            new ModelObservation { Month = "2026-03", Price = 120 }
+        };
+        var securities = new[] { new ModelSecurity { Key = "FUND", Name = "Underlying fund", SeriesJson = FundModelJson.Write(rows) } };
+        var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+        Microsoft.Extensions.DependencyInjection.LoggingServiceCollectionExtensions.AddLogging(services);
+        await using var provider = Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(services);
+        await using var renderer = new Microsoft.AspNetCore.Components.Web.HtmlRenderer(provider,
+            Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>(provider));
+        await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var component = await renderer.RenderComponentAsync<KCAS.Admin.Components.Shared.FundSecurityReturns>(Microsoft.AspNetCore.Components.ParameterView.FromDictionary(
+                new Dictionary<string, object?> { ["Securities"] = securities, ["DefaultTotalReturn"] = totalReturn }));
+            var html = System.Net.WebUtility.HtmlDecode(component.ToHtmlString());
+            Assert.Contains("<th>Monthly return</th><th>YTD</th><th>Source</th>", html);
+            Assert.Contains($"<td>2026-02</td><td>{132d:N4}</td><td>{300d:N4}</td><td>{.2:P2}</td><td>{expected:P2}</td>", html);
+            var marchMonthly = totalReturn ? "Not available" : (120d / 132 - 1).ToString("P2");
+            var marchYtd = totalReturn ? "Not available" : .2.ToString("P2");
+            Assert.Contains($"<td>2026-03</td><td>{120d:N4}</td><td>Not available</td><td>{marchMonthly}</td><td>{marchYtd}</td>", html);
+        });
+    }
+    [Fact]
+    public void YtdUsesPreviousDecemberForBothFullYearAndJanuary()
+    {
+        var rows = Enumerable.Range(0, 14).Select(i => new ModelObservation
+        {
+            Month = new DateTime(2024, 12, 1).AddMonths(i).ToString("yyyy-MM", System.Globalization.CultureInfo.InvariantCulture),
+            Price = 100 + i
+        }).ToArray();
+
+        Assert.Equal(.12, FundModelPresentation.YearToDateReturn(rows, "2025-12", false)!.Value, 10);
+        Assert.Equal(113d / 112 - 1, FundModelPresentation.YearToDateReturn(rows, "2026-01", false)!.Value, 10);
+    }
+    [Theory]
+    [InlineData("2025-12")]
+    [InlineData("2026-01")]
+    [InlineData("2026-03")]
+    public void YtdRequiresEveryMonthFromPriorDecember(string missing)
+    {
+        var rows = new[] { "2025-12", "2026-01", "2026-02", "2026-03" }
+            .Where(month => month != missing).Select(month => new ModelObservation { Month = month, Price = 100, TotalReturnIndex = 100 }).ToArray();
+
+        Assert.Null(FundModelPresentation.YearToDateReturn(rows, "2026-03", false));
+        Assert.Null(FundModelPresentation.YearToDateReturn(rows, "2026-03", true));
+    }
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0d)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    public void YtdDoesNotBridgeAnUnavailableTotalReturnObservation(double? januaryIndex)
+    {
+        var rows = new[]
+        {
+            new ModelObservation { Month = "2025-12", Price = 100, TotalReturnIndex = 200 },
+            new ModelObservation { Month = "2026-01", Price = 110, TotalReturnIndex = januaryIndex },
+            new ModelObservation { Month = "2026-02", Price = 120, TotalReturnIndex = 240 }
+        };
+
+        Assert.Equal(.20, FundModelPresentation.YearToDateReturn(rows, "2026-02", false)!.Value, 10);
+        Assert.Null(FundModelPresentation.YearToDateReturn(rows, "2026-02", true));
+    }
     [Fact]
     public void ChartScaleIncludesNegativeReturnsAndOutlyingCurrentPortfolio()
     {

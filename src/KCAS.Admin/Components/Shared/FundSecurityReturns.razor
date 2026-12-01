@@ -6,18 +6,19 @@
 </div>
 @if(Selected is { } selected)
 {
+    var observations = Observations;
     <p>@selected.Name · @selected.Currency · @ContextLabel</p>
     @if(AllowRefresh) { <FundMarketRefresh @key="key" Securities="@(Securities.ToList())" SecurityKey="@key" OnSaved="OnRefreshSaved" /> }
     <div class="btn-group mb-3" role="group" aria-label="Saved history period">
-        <button type="button" class="btn @(period==36 ? "btn-secondary" : "btn-outline-secondary")" aria-pressed="@(period==36 ? "true" : "false")" disabled="@(FundModelPresentation.SavedPeriod(Observations,36) is null)" @onclick="() => SetPeriod(36)">3 years</button>
-        <button type="button" class="btn @(period==60 ? "btn-secondary" : "btn-outline-secondary")" aria-pressed="@(period==60 ? "true" : "false")" disabled="@(FundModelPresentation.SavedPeriod(Observations,60) is null)" @onclick="() => SetPeriod(60)">5 years</button>
+        <button type="button" class="btn @(period==36 ? "btn-secondary" : "btn-outline-secondary")" aria-pressed="@(period==36 ? "true" : "false")" disabled="@(FundModelPresentation.SavedPeriod(observations,36) is null)" @onclick="() => SetPeriod(36)">3 years</button>
+        <button type="button" class="btn @(period==60 ? "btn-secondary" : "btn-outline-secondary")" aria-pressed="@(period==60 ? "true" : "false")" disabled="@(FundModelPresentation.SavedPeriod(observations,60) is null)" @onclick="() => SetPeriod(60)">5 years</button>
         <button type="button" class="btn @(period is null ? "btn-secondary" : "btn-outline-secondary")" aria-pressed="@(period is null ? "true" : "false")" @onclick="() => SetPeriod(null)">Max</button>
     </div>
     <div class="row g-3 mb-3">
-        <label class="col-md-4">CAR from month-end<select class="form-select" @bind="from" @bind:after="CustomPeriod">@foreach(var p in Observations.OrderBy(x=>x.Month)) { <option value="@p.Month">@p.Month</option> }</select></label>
-        <label class="col-md-4">CAR to month-end<select class="form-select" @bind="to" @bind:after="CustomPeriod">@foreach(var p in Observations.OrderByDescending(x=>x.Month)) { <option value="@p.Month">@p.Month</option> }</select></label>
+        <label class="col-md-4">CAR from month-end<select class="form-select" @bind="from" @bind:after="CustomPeriod">@foreach(var p in observations.OrderBy(x=>x.Month)) { <option value="@p.Month">@p.Month</option> }</select></label>
+        <label class="col-md-4">CAR to month-end<select class="form-select" @bind="to" @bind:after="CustomPeriod">@foreach(var p in observations.OrderByDescending(x=>x.Month)) { <option value="@p.Month">@p.Month</option> }</select></label>
     </div>
-    @if (FundModelPresentation.ReturnSince(Observations,from,to,total) is { } result)
+    @if (FundModelPresentation.ReturnSince(observations,from,to,total) is { } result)
     {
         <dl class="row mb-3">
             <dt class="col-sm-3">CAR (annualised)</dt><dd class="col-sm-9" title="Compounded annual return between the selected month-end observations; elapsed years = calendar months / 12.">@result.Car.ToString("P2") (@result.Months months)</dd>
@@ -26,10 +27,11 @@
         </dl>
     }
     else { <div class="alert alert-secondary" role="status">CAR unavailable: select an end month after the start month with both @(total ? "total-return index values" : "prices") available.</div> }
-    <div class="table-responsive"><table class="table"><thead><tr><th>Month</th><th>Closing price</th><th>Total-return index</th><th>Monthly return</th><th>Source</th></tr></thead><tbody>
-    @foreach(var observation in Observations.Where(x=>string.CompareOrdinal(x.Month,from)>=0 && string.CompareOrdinal(x.Month,to)<=0 && (year.Length==0 || x.Month.StartsWith(year))).OrderByDescending(x=>x.Month))
-    { var growth=FundModelPresentation.MonthlyReturn(Observations,observation.Month,total);
-      <tr><td>@observation.Month</td><td>@observation.Price.ToString("N4")</td><td>@(observation.TotalReturnIndex?.ToString("N4") ?? "Not available")</td><td>@(growth?.ToString("P2") ?? "Not available")</td><td class="text-break">@observation.Source</td></tr> }
+    <div class="table-responsive"><table class="table"><thead><tr><th>Month</th><th>Closing price</th><th>Total-return index</th><th>Monthly return</th><th>YTD</th><th>Source</th></tr></thead><tbody>
+    @foreach(var observation in observations.Where(x=>string.CompareOrdinal(x.Month,from)>=0 && string.CompareOrdinal(x.Month,to)<=0 && (year.Length==0 || x.Month.StartsWith(year))).OrderByDescending(x=>x.Month))
+    { var growth=FundModelPresentation.MonthlyReturn(observations,observation.Month,total);
+      var ytd=FundModelPresentation.YearToDateReturn(observations,observation.Month,total);
+      <tr><td>@observation.Month</td><td>@observation.Price.ToString("N4")</td><td>@(observation.TotalReturnIndex?.ToString("N4") ?? "Not available")</td><td>@(growth?.ToString("P2") ?? "Not available")</td><td>@(ytd?.ToString("P2") ?? "Not available")</td><td class="text-break">@observation.Source</td></tr> }
     </tbody></table></div>
 }
 else { <p>No security observations are available.</p> }

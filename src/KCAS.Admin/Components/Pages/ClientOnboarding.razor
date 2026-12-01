@@ -64,10 +64,39 @@
     </section>
     <section class="work-area">
         <h2>Compliance risk and recommendation</h2>
+        @if (model.Client.RequiresClientAcceptance && !model.BraGateConfigured)
+        {
+            <p class="text-warning-emphasis">No controlled BRA basis is registered. The ML / TF / PF acceptance requirement is not active.</p>
+        }
+        @if (model.BraRiskBlocker is { } braBlocker)
+        {
+            <p class="text-danger" role="status">@braBlocker</p>
+            @if (model.CanPrepare && model.BraBasis is not null)
+            {
+                <p><a href="@($"/clients/{ClientId}/risk/bra/update")">Prepare or refresh the report</a></p>
+            }
+        }
         @if (model.BraRiskReport is { } braReport)
         {
-            <p>BRA-linked ML / TF / PF proposal: @braReport.PerformedBy · @braReport.RecordedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm") ·
+            var content = braReport.ReadContent();
+            <p>BRA-linked ML / TF / PF report: @braReport.PerformedBy · @braReport.RecordedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm") ·
                 <a href="@($"/clients/{ClientId}/risk/bra")">View calculations and mitigating evidence</a></p>
+            <p class="text-break">BRA used: @(content.Basis?.Label ?? braReport.BraReference)</p>
+            <div class="table-responsive">
+                <table class="table table-sm">
+                    <thead><tr><th>Risk</th><th>Before controls</th><th>After controls</th></tr></thead>
+                    <tbody>
+                        @foreach (var row in content.Scenarios)
+                        {
+                            <tr><th scope="row">@row.RiskType</th><td>@row.InherentScore (@ClientBraRiskMethod.Rating(row.InherentScore))</td><td>@row.ResidualScore (@ClientBraRiskMethod.Rating(row.ResidualScore))</td></tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+        else if (model.CanPrepare && model.Client.RequiresClientAcceptance)
+        {
+            <a href="@($"/clients/{ClientId}/risk/bra")">Open ML / TF / PF report</a>
         }
         @if (model.Assessment is { } assessment)
         {
@@ -75,7 +104,7 @@
             <p>@assessment.Narrative</p>
             @foreach (var response in assessment.Responses) { <p><strong>@response.SelectedOption?.Label:</strong> @response.Explanation</p> }
         }
-        <p>@(model.IsReady ? "Required preparation is supported. The authorised KI decides acceptance." : "Resolve the listed preparation and check gaps before acceptance.")</p>
+        <p>@(model.IsDecisionReady ? "Required preparation is supported. The authorised KI decides acceptance." : "Resolve the listed preparation and check gaps before acceptance.")</p>
     </section>
     @if (model.Request is { } request)
     {
@@ -89,7 +118,7 @@
             <div role="status" aria-live="polite" class="@(copyFailed ? "text-danger mt-2" : "text-success mt-2")">@copyStatus</div>
             @if (model.CanPrepare && request.Status is "AwaitingCodex" or "ResultsRecorded")
             {
-                <button class="btn btn-outline-primary mt-3" disabled="@(busy || !model.IsReady)" @onclick="ValidateAsync">Validate recorded results</button>
+                <button class="btn btn-outline-primary mt-3" disabled="@(busy || !model.IsDecisionReady)" @onclick="ValidateAsync">Validate recorded results</button>
             }
             @if (request.CompletedAtUtc is not null)
             {
@@ -111,10 +140,14 @@
     {
         <section class="work-area">
             <h2 id="ki-decision">Key Individual decision</h2>
+            @if (model.Request is { Status: "ResultsRecorded" } validated && validated.CompletedContentHash != model.ContentHash)
+            {
+                <p class="text-danger">Recorded results changed since validation. Revalidate them before accepting.</p>
+            }
             <label class="form-label" for="acceptanceDecision">Decision</label>
             <select id="acceptanceDecision" class="form-select" @bind="decision"><option value="Accepted">Accept</option><option value="ReturnForClarification">Return for clarification</option><option value="Declined">Decline</option></select>
             <label class="form-label mt-2" for="decisionReason">Decision reasons and conditions</label><textarea id="decisionReason" class="form-control" rows="3" @bind="decisionReason"></textarea>
-            <button class="btn btn-primary mt-3" disabled="@(busy || decision == "Accepted" && (!model.IsReady || model.Request?.Status == "AwaitingCodex"))" @onclick="DecideAsync">Record KI decision</button>
+            <button class="btn btn-primary mt-3" disabled="@(busy || decision == "Accepted" && (!model.IsDecisionReady || model.Request?.Status == "AwaitingCodex" || model.Request is { Status: "ResultsRecorded" } completed && completed.CompletedContentHash != model.ContentHash))" @onclick="DecideAsync">Record KI decision</button>
         </section>
     }
     @if (model.CanPrepare && (model.IsAccepted || !model.Client.RequiresClientAcceptance))

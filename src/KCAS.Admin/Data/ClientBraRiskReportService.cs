@@ -13,6 +13,8 @@ public sealed class ClientBraRiskReportService(IDbContextFactory<ApplicationDbCo
     public async Task<ClientBraRiskModel> LoadAsync(int clientId, ClaimsPrincipal principal, int? reportId = null)
     {
         var review = await onboarding.LoadAsync(clientId, principal);
+        if (review.IsAccepted && review.BraGateConfigured)
+            throw new ValidationException("Start a new acceptance review before replacing the report for an accepted scope.");
         await using var db = await factory.CreateDbContextAsync();
         if (!await PermissionAsync(db, principal, KcasPermissions.RiskAssessmentsView)) throw new UnauthorizedAccessException("Current risk-assessment viewing permission is required.");
         var history = await db.ClientBraRiskReports.AsNoTracking().Where(x => x.ClientId == clientId).OrderByDescending(x => x.Id).ToListAsync();
@@ -29,6 +31,10 @@ public sealed class ClientBraRiskReportService(IDbContextFactory<ApplicationDbCo
         await db.Database.ExecuteSqlInterpolatedAsync($"SELECT Id FROM Clients WHERE Id = {clientId} FOR UPDATE");
         var review = await onboarding.LoadAsync(clientId, principal);
         if (edit.SourceContentHash != review.ChecksContentHash) throw new ValidationException("Client checks changed. Reload report preparation before saving.");
+        if (edit.ExpectedBasis != review.BraBasis)
+            throw new ValidationException("The controlled BRA basis changed. Reload report preparation before saving.");
+        if (review.BraGateConfigured && review.BraBasis is null)
+            throw new ValidationException("Register a current controlled BRA basis before recording this report.");
         var previousId = await db.ClientBraRiskReports.Where(x => x.ClientId == clientId).OrderByDescending(x => x.Id).Select(x => (int?)x.Id).FirstOrDefaultAsync();
         if (edit.PreviousReportId != previousId) throw new ValidationException("A newer report was recorded. Reload before saving.");
         if (string.IsNullOrWhiteSpace(edit.BraReference) || edit.BraReference.Length > 20000 || string.IsNullOrWhiteSpace(reason) || reason.Length > 20000)
@@ -37,6 +43,7 @@ public sealed class ClientBraRiskReportService(IDbContextFactory<ApplicationDbCo
         var actor = await db.Users.AsNoTracking().SingleAsync(x => x.Id == principal.FindFirstValue(ClaimTypes.NameIdentifier));
         var user = actor.Email ?? actor.UserName ?? actor.Id;
         var content = JsonSerializer.Deserialize<ClientBraRiskContent>(JsonSerializer.Serialize(edit.Content))!;
+        content.Basis = review.BraBasis;
         var ids = content.Scenarios.SelectMany(x => x.Evidence).Select(x => x.EvidenceItemId).Distinct().ToList();
         var files = await db.ClientEvidenceItems.AsNoTracking().Where(x => x.ClientId == clientId && ids.Contains(x.Id)).ToDictionaryAsync(x => x.Id);
         var root = await db.ClientEvidenceScanRoots.AsNoTracking().Where(x => x.IsActive).OrderByDescending(x => x.Id).Select(x => x.RootPath).FirstOrDefaultAsync();

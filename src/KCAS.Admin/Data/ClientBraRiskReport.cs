@@ -22,6 +22,7 @@ public sealed class ClientBraRiskReport
 
 public sealed class ClientBraRiskContent
 {
+    public ClientAcceptanceBraBasis? Basis { get; set; }
     public string Scope { get; set; } = "";
     public string Limitations { get; set; } = "";
     public List<ClientBraRiskScenario> Scenarios { get; set; } = [];
@@ -102,6 +103,7 @@ public sealed class ClientBraRiskEdit
     public int? PreviousReportId { get; set; }
     public string SourceContentHash { get; set; } = "";
     public string BraReference { get; set; } = "";
+    public ClientAcceptanceBraBasis? ExpectedBasis { get; set; }
     public string PerformedBy { get; set; } = "Human reviewer";
     public ClientBraRiskContent Content { get; set; } = new() { Scenarios = ClientBraRiskMethod.RiskTypes.Select(type => new ClientBraRiskScenario { RiskType = type }).ToList() };
 }
@@ -109,5 +111,7 @@ public sealed class ClientBraRiskEdit
 public sealed record ClientBraRiskModel(ClientOnboardingModel ClientReview, ClientBraRiskReport? Report,
     IReadOnlyList<ClientBraRiskReport> History, bool CanPrepare)
 {
-    public bool IsCurrent => Report is { ImportPackageId: null } && Report.SourceContentHash == ClientReview.ChecksContentHash;
+    public bool IsCurrent => Report is { ImportPackageId: null } &&
+        (ClientReview.IsAccepted && Report.Id == ClientReview.BraRiskReport?.Id ||
+         Report.SourceContentHash == ClientReview.ChecksContentHash && Report.ReadContent().Basis == ClientReview.BraBasis);
 }

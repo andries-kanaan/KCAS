@@ -8,6 +8,10 @@ namespace KCAS.Admin.Data;
 
 public sealed record AumSnapshotInfo(long Id, string Source, DateOnly AsOf, int Holdings, double Opening, AumFund[] Funds, AumRunAssumptions Assumptions);
 public sealed record AumSavedRunInfo(long Id, DateTime At, string Actor, string Name);
+public sealed record AumRateReviewRow(string Fund, double PreviousCar, double ProposedCar, DateOnly AsOf, long ValuationId, string Source);
+public sealed record AumBaselineCoverage(string Fund, int Holdings, double Opening);
+public sealed record AumBaselineReview(string Stamp, DateOnly OpeningAsOf, DateOnly RatesThrough, AumRateReviewRow[] Rates,
+    AumBaselineCoverage[] Coverage, string[] Blockers);
 public sealed record AumSavedProjection(int EngineVersion, long SnapshotId, string SourceHash, DateOnly AsOf, string Name,
     string Source, AumFund[] DefaultRates, Dictionary<string, double> Overrides, AumProjectionResult Defaults, AumProjectionResult Active)
 {
@@ -50,6 +54,72 @@ public sealed class AumProjectionService(IDbContextFactory<ApplicationDbContext>
         db.ModelEvents.Add(entry);
         await db.SaveChangesAsync();
         return Info(entry.Id, snapshot);
+    }
+
+    public async Task<AumBaselineReview> ReviewFundRatesAsync(long snapshotId, DateOnly through, ClaimsPrincipal user)
+    {
+        await using var db = await factory.CreateDbContextAsync();
+        await RequireAdministratorAsync(db, user);
+        return (await ReviewFundRatesAsync(db, snapshotId, through)).Review;
+    }
+
+    public async Task<AumSnapshotInfo> PublishFundRatesAsync(long snapshotId, DateOnly through, string stamp, ClaimsPrincipal user)
+    {
+        await using var db = await factory.CreateDbContextAsync();
+        var actor = await RequireAdministratorAsync(db, user);
+        await using var tx = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+        var (review, s) = await ReviewFundRatesAsync(db, snapshotId, through);
+        if (review.Blockers.Length != 0 || review.Stamp != stamp)
+            throw new ValidationException("The baseline or its source valuations changed. Review again before publishing.");
+        s = ApplyPilotRates(s, review.Rates);
+        s = s with { Source = $"KCAS fund rates through {through:yyyy-MM-dd}; opening portfolio {s.AsOf:yyyy-MM-dd}",
+            SourceHash = FundModelService.Hash(FundModelJson.Write(new { s.SourceHash, snapshotId, review.Rates })) };
+        AumProjectionEngine.Run(s);
+        var entry = new ModelEvent { Action = SnapshotEvent, Actor = actor, AtUtc = DateTime.UtcNow, DetailJson = FundModelJson.Write(s) };
+        db.ModelEvents.Add(entry);
+        await db.SaveChangesAsync();
+        FundModelService.Audit(db, null, "AumBaselinePublished", actor, new { entry.Id, PreviousSnapshot = snapshotId, review.OpeningAsOf, review.RatesThrough, review.Rates });
+        await db.SaveChangesAsync();
+        await tx.CommitAsync();
+        return Info(entry.Id, s);
+    }
+
+    private static async Task<(AumBaselineReview Review, AumSnapshot Snapshot)> ReviewFundRatesAsync(ApplicationDbContext db, long snapshotId, DateOnly through)
+    {
+        var current = await db.ModelEvents.AsNoTracking().Where(x => x.Action == SnapshotEvent).OrderByDescending(x => x.Id).FirstOrDefaultAsync()
+            ?? throw new ValidationException("Import the initial opening portfolio and schedules first.");
+        if (current.Id != snapshotId) throw new ValidationException("A different AUM baseline has been published. Reload it before reviewing rates.");
+        var s = Parse(current.DetailJson);
+        if (through.Year < 2000 || through > DateOnly.FromDateTime(DateTime.UtcNow))
+            throw new ValidationException("Select a completed rate reference date.");
+        var available = await FundValuationService.PilotRatesAsync(db, through);
+        var rates = new List<AumRateReviewRow>();
+        var blockers = new List<string>();
+        foreach (var name in new[] { AumProjectionEngine.Equity, "Global SA" })
+        {
+            var fund = s.Funds.SingleOrDefault(f => f.Name == name);
+            var record = available.FirstOrDefault(x => FundValuationService.AumMapping(x.Fund.Name)?.Fund == name).Record;
+            if (fund is null || record?.Input.ForecastCar is not double rate || through.DayNumber - record.Input.AsOf.DayNumber > 45)
+            {
+                blockers.Add($"{name}: no compatible published NAV and CAR dated within 45 days of the rate reference date.");
+                continue;
+            }
+            rates.Add(new(name, fund.Car, rate, record.Input.AsOf, record.Id, record.Input.Source));
+        }
+        if (rates.Count == 2 && rates.All(x => x.PreviousCar == x.ProposedCar)) blockers.Add("The two pilot rates already match the active defaults.");
+        var coverage = s.Holdings.GroupBy(x => x.Fund).Select(g => new AumBaselineCoverage(s.Funds[g.Key].Name, g.Count(), g.Sum(x => x.Opening)))
+            .OrderByDescending(x => x.Opening).ToArray();
+        return (new(FundModelService.Hash(FundModelJson.Write(new { snapshotId, through, rates })), s.AsOf, through,
+            rates.ToArray(), coverage, blockers.ToArray()), s);
+    }
+
+    internal static AumSnapshot ApplyPilotRates(AumSnapshot s, AumRateReviewRow[] rates)
+    {
+        if (rates.Length != 2 || rates.Count(r => r.Fund == AumProjectionEngine.Equity) != 1 || rates.Count(r => r.Fund == "Global SA") != 1 ||
+            rates.Any(r => !double.IsFinite(r.ProposedCar) || r.ProposedCar is < -.8 or > 2 || !s.Funds.Any(f => f.Name == r.Fund)))
+            throw new ValidationException("Supply one reviewed rate for each pilot fund.");
+        var lookup = rates.ToDictionary(r => r.Fund, StringComparer.Ordinal);
+        return s with { Funds = s.Funds.Select(f => lookup.TryGetValue(f.Name, out var rate) ? f with { Car = rate.ProposedCar } : f).ToArray() };
     }
 
     public async Task<AumSavedProjection> PreviewAsync(long snapshotId, string name, Dictionary<string, double> overrides, ClaimsPrincipal user)
