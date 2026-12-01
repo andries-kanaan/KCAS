@@ -14,8 +14,8 @@ public sealed record FundValuationPerformance(FundValuationRecord Record, double
 
 public sealed class FundValuationService(IDbContextFactory<ApplicationDbContext> factory)
 {
-    private const string Published = "FundValuationPublished";
-    private sealed record PublishedInput(string Currency, FundValuationInput Input);
+    internal const string Published = "FundValuationPublished";
+    internal sealed record PublishedInput(string Currency, FundValuationInput Input);
     public const string HistoricalNet = "Historical net NAV";
     public const string EquityLegacyNet = "Historical net NAV (legacy EO fee basis)";
 

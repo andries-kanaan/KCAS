@@ -38,6 +38,113 @@ public class FundModelTransferUnitTests
 public class FundModelTransferIntegrationTests(KcasWebApplicationFactory factory)
 {
     [Fact]
+    public async Task VersionTwoBackfillsAnAlreadyTransferredFundWithoutDuplicatingOrReplacingItsHistory()
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var user = await Admin(scope);
+        var directory = Path.Combine(Path.GetTempPath(), "kcas-fund-history-transfer-" + Guid.NewGuid().ToString("N"));
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["FundModelling:TransferStorageRoot"] = directory }).Build();
+        var service = new FundModelTransferService(scope.ServiceProvider.GetRequiredService<IDbContextFactory<ApplicationDbContext>>(),
+            config, scope.ServiceProvider.GetRequiredService<IHostEnvironment>());
+        var navs = scope.ServiceProvider.GetRequiredService<FundNavHistoryService>();
+        var valuations = scope.ServiceProvider.GetRequiredService<FundValuationService>();
+        var wraps = scope.ServiceProvider.GetRequiredService<FundWrapAllocationService>();
+        var histories = scope.ServiceProvider.GetRequiredService<FundWrapHistoryService>();
+        var key = Guid.NewGuid().ToString("N");
+        var fund = new ModelFund { Key = key, Name = "History transfer " + key };
+        var security = new ModelSecurity { Key = "H" + key, Name = "Historical-only security",
+            SeriesJson = FundModelJson.Write(new[] { new ModelObservation { Month = "2024-04", Price = 100, Source = "Synthetic statement" } }) };
+        db.AddRange(fund, security);
+        await db.SaveChangesAsync();
+        var sourceId = fund.Id;
+        Task<string> Revision(int id) => db.ModelFunds.AsNoTracking().Where(f => f.Id == id).Select(f => f.Revision).SingleAsync();
+        var feb = new DateOnly(2024, 2, 29);
+        var mar = new DateOnly(2024, 3, 31);
+        var apr = new DateOnly(2024, 4, 30);
+        var nav = new FundNavHistoryInput("USD", [new(mar, 1m, "NAV", "March"), new(apr, 1.05m, "NAV", "April")]);
+        var weights = new WrapWeights(0, [new(security.Key, 100)]);
+        var valuation = new FundValuationInput(apr, "Synthetic valuation", 10, 0, 110, 1.05m, null, "", "", [new(security.Key, "USD", 100, 1)]);
+        await navs.SaveAsync(sourceId, await Revision(sourceId), nav, user);
+        await wraps.RecordAllocationAsync(sourceId, await Revision(sourceId), new(mar, "Approved weights", weights), user);
+        await wraps.SaveScenarioAsync(sourceId, await Revision(sourceId), new("What if", weights), user);
+        await wraps.RecordCloseAsync(sourceId, await Revision(sourceId), new(apr, "Dated price", [new(security.Key, 100, null)]), user);
+        await histories.SaveAsync(sourceId, await Revision(sourceId), new("Workbook", feb, 1m, mar, weights, 0,
+            [new(mar, .01m, "B1", []), new(apr, .02m, "B2", [new(security.Key, .02m, "Underlying prices")])]), user);
+        var review = await valuations.ReviewAsync(sourceId, valuation, user);
+        await valuations.PublishAsync(sourceId, valuation, review.Stamp, user);
+
+        var exported = await service.ExportAsync([sourceId], false, "TestPwd7", "Transfer history", user);
+        Assert.Equal(6, exported.HistoryRecords);
+        Assert.Equal(1, exported.Securities);
+        var downloaded = await service.DownloadAsync(exported.PackageId, user);
+        byte[] bytes;
+        await using (var stream = downloaded!.Value.Content)
+        {
+            using var buffer = new MemoryStream();
+            await stream.CopyToAsync(buffer);
+            bytes = buffer.ToArray();
+        }
+        var package = FundModelJson.Read<FundModelPackage>(Encoding.UTF8.GetString(FundModelTransferEncryption.Decrypt(bytes, "TestPwd7")));
+        Assert.Equal(2, package.Version);
+        await db.ModelEvents.Where(e => e.FundId == sourceId).ExecuteDeleteAsync();
+        await db.ModelFunds.Where(f => f.Id == sourceId).ExecuteDeleteAsync();
+        await db.ModelSecurities.Where(s => s.Key == security.Key).ExecuteDeleteAsync();
+        db.ChangeTracker.Clear();
+
+        var legacy = new FundModelPackage { SourceSystem = package.SourceSystem, ExportedBy = package.ExportedBy,
+            Reason = "Legacy export with fund only", Funds = package.Funds };
+        var old = Encode(legacy);
+        var oldPreview = await service.PreviewAsync(old, "TestPwd7", user);
+        Assert.Equal(1, oldPreview.Package.Version);
+        Assert.Equal(1, await service.ApplyAsync(old, "TestPwd7", oldPreview.Stamp, "Import legacy package", user));
+        var liveId = await db.ModelFunds.Where(f => f.Key == key).Select(f => f.Id).SingleAsync();
+        Assert.NotEqual(sourceId, liveId);
+        Assert.Null(await navs.LoadAsync(liveId, user));
+
+        var preview = await service.PreviewAsync(bytes, "TestPwd7", user);
+        Assert.True(preview.CanApply, string.Join(" ", preview.Conflicts));
+        Assert.Contains(preview.Rows, r => r.Kind == "Fund" && r.Action == "Unchanged");
+        Assert.Contains(preview.Rows, r => r.Kind == "Unit NAV growth history" && r.Name.Contains("2 NAV observations") && r.Action == "Create");
+        Assert.Equal(7, await service.ApplyAsync(bytes, "TestPwd7", preview.Stamp, "Backfill missing history", user));
+        var saved = await navs.LoadAsync(liveId, user);
+        Assert.Equal(.05m, saved!.Rows[^1].Return);
+        Assert.Single(await valuations.HistoryAsync(liveId, user));
+        Assert.Equal(2, (await histories.LoadAsync(liveId, user))!.Rows.Length);
+        var book = await wraps.LoadAsync(liveId, user);
+        Assert.Single(book.Allocations);
+        Assert.Single(book.Scenarios);
+        Assert.Single(book.Closes);
+        var repeat = await service.PreviewAsync(bytes, "TestPwd7", user);
+        Assert.All(repeat.Rows, r => Assert.Equal("Unchanged", r.Action));
+        Assert.Equal(0, await service.ApplyAsync(bytes, "TestPwd7", repeat.Stamp, "Repeated import", user));
+
+        var last = new DateOnly(2024, 5, 31);
+        var sourceEvent = package.History.Single(e => e.Action == FundNavHistoryService.Saved);
+        package.History.Add(sourceEvent with { SourceEventId = package.History.Max(e => e.SourceEventId) + 1,
+            DetailJson = FundModelJson.Write(nav with { Points = [.. nav.Points, new(last, 1.1m, "NAV", "Source May")] }) });
+        var extension = Encode(package);
+        var extensionPreview = await service.PreviewAsync(extension, "TestPwd7", user);
+        Assert.Contains(extensionPreview.Rows, r => r.Action == "Add missing history");
+        await navs.SaveAsync(liveId, await Revision(liveId), nav with { Points = [.. nav.Points, new(last, 1.2m, "NAV", "Live May")] }, user);
+        await Assert.ThrowsAsync<ValidationException>(() => service.ApplyAsync(extension, "TestPwd7", extensionPreview.Stamp, "Stale import", user));
+        var conflict = await service.PreviewAsync(extension, "TestPwd7", user);
+        Assert.Contains(conflict.Conflicts, c => c.Contains("Unit NAV growth history"));
+        Assert.Equal(1.2m, (await navs.LoadAsync(liveId, user))!.Rows[^1].Point.Nav);
+        Assert.Contains((await service.PreviewAsync(bytes, "TestPwd7", user)).Rows, r => r.Action == "Keep additional live history");
+        Assert.Equal(liveId, await db.ModelFunds.Where(f => f.Key == key).Select(f => f.Id).SingleAsync());
+
+        await db.ModelEvents.Where(e => e.FundId == liveId).ExecuteDeleteAsync();
+        await db.ModelFunds.Where(f => f.Id == liveId).ExecuteDeleteAsync();
+        await db.ModelSecurities.Where(s => s.Key == security.Key).ExecuteDeleteAsync();
+        Directory.Delete(directory, true);
+
+        static byte[] Encode(FundModelPackage p) =>
+            FundModelTransferEncryption.Encrypt(Encoding.UTF8.GetBytes(FundModelJson.Write(p)), "TestPwd7");
+    }
+
+    [Fact]
     public async Task RoundtripMapsIdsPreservesRunsRepeatsAndChecksPreviewAndLiveConflicts()
     {
         using var scope=factory.Services.CreateScope();var db=scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();

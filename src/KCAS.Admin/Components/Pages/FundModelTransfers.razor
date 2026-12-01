@@ -21,7 +21,7 @@
     <div class="row g-3 mt-1"><label class="col-md-6">Package passphrase<input type="password" class="form-control" autocomplete="new-password" @bind="exportPassword" /></label><label class="col-md-6">Confirm passphrase<input type="password" class="form-control" autocomplete="new-password" @bind="confirmPassword" /></label></div>
     <button type="button" class="btn btn-primary mt-3" disabled="@(selected.Count==0)" @onclick="Export">Create encrypted package</button>
     </fieldset>
-    @if(exported is not null){<div class="mt-3"><p>@exported.Funds funds · @exported.Securities securities · @exported.Runs completed runs</p><a class="btn btn-outline-primary" href="@($"/fund-models/transfers/{exported.PackageId}/download")">Download encrypted package</a></div>}
+    @if(exported is not null){<div class="mt-3"><p>@exported.Funds funds · @exported.Securities securities · @exported.HistoryRecords fund history records · @exported.Runs completed runs</p><a class="btn btn-outline-primary" href="@($"/fund-models/transfers/{exported.PackageId}/download")">Download encrypted package</a></div>}
 </section>
 <section class="work-area">
     <h2>Preview and apply package</h2>
@@ -30,6 +30,8 @@
     <label class="d-block mt-3">Package passphrase<input type="password" class="form-control" autocomplete="current-password" @bind="importPassword" @bind:after="ClearPreview" /></label>
     <button type="button" class="btn btn-outline-primary mt-3" disabled="@(bytes is null)" @onclick="Preview">Preview package</button>
     @if(preview is not null){
+        @if(preview.Package.Version == 1) { <p class="alert alert-warning mt-3">This older package does not contain fund growth history, published valuations or dated wrap modelling records. Create a fresh package on the updated source server to transfer them.</p> }
+        else if(preview.Package.History.Count == 0) { <p class="text-muted mt-3">No saved fund history records for these funds are in this package.</p> }
         <dl class="row mt-3"><dt class="col-sm-3">Source export:</dt><dd class="col-sm-9 text-break">@preview.Package.ExportedBy · @preview.Package.CreatedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm")</dd><dt class="col-sm-3">Export reason:</dt><dd class="col-sm-9 text-break">@preview.Package.Reason</dd></dl>
         <div class="table-responsive"><table class="table"><thead><tr><th>Record</th><th>Name</th><th>Action on this server</th></tr></thead><tbody>@foreach(var r in preview.Rows){<tr><td>@r.Kind</td><td>@r.Name</td><td>@r.Action</td></tr>}</tbody></table></div>
         @foreach(var conflict in preview.Conflicts.Distinct()){<p class="alert alert-danger">@conflict</p>}
@@ -56,7 +58,7 @@
     private Task ChooseFile(InputFileChangeEventArgs e)=>Attempt(async()=>{ClearPreview();bytes=null;using var stream=e.File.OpenReadStream(50*1024*1024+1024);using var memory=new MemoryStream();await stream.CopyToAsync(memory);bytes=memory.ToArray();});
     private Task Export()=>Attempt(async()=>{exported=null;if(exportPassword!=confirmPassword)throw new InvalidOperationException("Package passphrases do not match.");exported=await Transfers.ExportAsync(selected,includeRuns,exportPassword,exportReason,user);exportPassword=confirmPassword="";message="Encrypted package created. Running/queued and deleted runs are not included.";});
     private Task Preview()=>Attempt(async()=>{ClearPreview();preview=await Transfers.PreviewAsync(bytes!,importPassword,user);message=preview.CanApply?"Preview complete; confirm before applying.":"Conflicts found. Nothing was changed.";error=!preview.CanApply;});
-    private Task Apply()=>Attempt(async()=>{if(!confirmed||preview is null)throw new InvalidOperationException("Preview and confirm first.");var count=await Transfers.ApplyAsync(bytes!,importPassword,preview.Stamp,importReason,user);message=$"Package applied: {count} records created or updated. Existing matching records were not duplicated. Source run numbers may differ on this server; provenance is retained in the transfer audit.";bytes=null;importPassword="";ClearPreview();funds=await Transfers.FundsAsync(user);});
+    private Task Apply()=>Attempt(async()=>{if(!confirmed||preview is null)throw new InvalidOperationException("Preview and confirm first.");var count=await Transfers.ApplyAsync(bytes!,importPassword,preview.Stamp,importReason,user);message=$"Package applied: {count} records created or updated. Existing matching records were not duplicated. Source history and run numbers may differ on this server; provenance is retained in the transfer audit.";bytes=null;importPassword="";ClearPreview();funds=await Transfers.FundsAsync(user);});
     private Task CheckRuntime()=>Attempt(async()=>{runtime=await Runtime.CheckAsync();});
     private async Task Attempt(Func<Task> action){if(busy)return;busy=true;error=false;message=null;try{await action();}catch(Exception ex){message=ex.Message;error=true;}finally{busy=false;}}
 }

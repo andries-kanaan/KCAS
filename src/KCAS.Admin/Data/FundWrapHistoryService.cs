@@ -13,7 +13,7 @@ public sealed record WrapHistoryRecord(long Id, string Actor, DateTime SavedUtc,
 
 public sealed class FundWrapHistoryService(IDbContextFactory<ApplicationDbContext> factory)
 {
-    private const string Saved = "WrapWorkbookHistorySaved";
+    internal const string Saved = "WrapWorkbookHistorySaved";
 
     public async Task<WrapHistoryRecord?> LoadAsync(int fundId, ClaimsPrincipal principal)
     {
@@ -34,9 +34,7 @@ public sealed class FundWrapHistoryService(IDbContextFactory<ApplicationDbContex
         if (fund.Archived || fund.Revision != revision)
             throw new ValidationException("The fund changed or is archived. Reload before importing its history.");
         var keys = (await db.ModelSecurities.Where(s => s.Currency == fund.Currency).Select(s => s.Key).ToArrayAsync()).ToHashSet(StringComparer.Ordinal);
-        // Only the worksheet calculation can leave a zero-contribution portion unallocated.
-        FundWrapAllocationService.ValidateWeights(input.ModelWeights with { CashPercent = input.UnallocatedPercent }, keys);
-        _ = Calculate(input);
+        Validate(input, keys);
         var json = FundModelJson.Write(input);
         var prior = await db.ModelEvents.AsNoTracking().Where(e => e.FundId == fundId && e.Action == Saved)
             .OrderByDescending(e => e.Id).Select(e => new { e.Id, e.DetailJson }).FirstOrDefaultAsync();
@@ -47,6 +45,13 @@ public sealed class FundWrapHistoryService(IDbContextFactory<ApplicationDbContex
         fund.UpdatedUtc = row.AtUtc;
         await db.SaveChangesAsync();
         return row.Id;
+    }
+
+    internal static void Validate(WrapHistoryImport input, IReadOnlySet<string> keys)
+    {
+        // Only the worksheet calculation can leave a zero-contribution portion unallocated.
+        FundWrapAllocationService.ValidateWeights(input.ModelWeights with { CashPercent = input.UnallocatedPercent }, keys);
+        _ = Calculate(input);
     }
 
     internal static WrapHistoryRow[] Calculate(WrapHistoryImport input)
