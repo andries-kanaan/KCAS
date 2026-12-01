@@ -7,7 +7,7 @@ Use **Investments > Fund modelling > Global SA > Wrap allocations**. A model wra
 - **Calculate monthly growth** compounds the return before and after each effective close. Weights drift with returns between allocation changes; month-end does not rebalance the wrap. A month-end change affects the next month's returns. Missing rebalance prices block the month by default. The explicit estimate option interpolates geometrically between available month-end prices and marks affected months. Missing month-end prices are not invented.
 - **New what-if scenario** saves a comparison allocation, not an effective allocation. A saved scenario uses its weights once at the report's opening close and drifts from there. A scenario never replaces historical weights.
 - Gross means before wrap-level fees, not before charges already reflected in the underlying prices. An optional documented annual asset-based fee is shown separately as a modeled drag; cash and fees compound ACT/365. This does not calculate performance-driven fees or client-specific charges, publish a NAV, or update AUM defaults.
-- Allocation records, scenario revisions and dated prices are local fund records. Existing fund model transfers do not yet carry them.
+- Version 2 fund modelling transfers carry allocation records, scenario revisions and dated prices, along with the securities they reference. They do not turn what-if allocations into effective allocations.
 
 ## Separate workbook growth history
 

@@ -12,9 +12,9 @@ public sealed record WrapReturnReport(WrapReturnRequest Request, WrapMonthReturn
 
 public sealed class FundWrapAllocationService(IDbContextFactory<ApplicationDbContext> factory)
 {
-    private const string AllocationRecorded = "WrapAllocationRecorded";
-    private const string ScenarioSaved = "WrapScenarioSaved";
-    private const string CloseRecorded = "WrapCloseRecorded";
+    internal const string AllocationRecorded = "WrapAllocationRecorded";
+    internal const string ScenarioSaved = "WrapScenarioSaved";
+    internal const string CloseRecorded = "WrapCloseRecorded";
 
     public async Task<WrapBook> LoadAsync(int fundId, ClaimsPrincipal principal)
     {
@@ -60,12 +60,7 @@ public sealed class FundWrapAllocationService(IDbContextFactory<ApplicationDbCon
                 ValidateWeights(scenario.Weights, securities);
                 break;
             case WrapClose close:
-                ValidateDateAndReference(close.Date, close.Reference);
-                if (close.Quotes.Length is < 1 or > 150 ||
-                    close.Quotes.Select(q => q.Security).Distinct(StringComparer.Ordinal).Count() != close.Quotes.Length ||
-                    close.Quotes.Any(q => !securities.Contains(q.Security) || q.Price is null && q.TotalReturnIndex is null ||
-                       q.Price is <= 0 or > 1_000_000_000_000m || q.TotalReturnIndex is <= 0 or > 1_000_000_000_000m))
-                    throw new ValidationException("Enter distinct same-currency securities with a positive price or total-return index.");
+                ValidateClose(close, securities);
                 break;
             default:
                 throw new InvalidOperationException("Unsupported fund allocation record.");
@@ -126,7 +121,17 @@ public sealed class FundWrapAllocationService(IDbContextFactory<ApplicationDbCon
             throw new ValidationException("Use distinct same-currency securities with positive weights; holdings plus cash must total exactly 100%.");
     }
 
-    private static void ValidateDateAndReference(DateOnly date, string reference)
+    internal static void ValidateClose(WrapClose close, IReadOnlySet<string> securities)
+    {
+        ValidateDateAndReference(close.Date, close.Reference);
+        if (close.Quotes.Length is < 1 or > 150 ||
+            close.Quotes.Select(q => q.Security).Distinct(StringComparer.Ordinal).Count() != close.Quotes.Length ||
+            close.Quotes.Any(q => !securities.Contains(q.Security) || q.Price is null && q.TotalReturnIndex is null ||
+               q.Price is <= 0 or > 1_000_000_000_000m || q.TotalReturnIndex is <= 0 or > 1_000_000_000_000m))
+            throw new ValidationException("Enter distinct same-currency securities with a positive price or total-return index.");
+    }
+
+    internal static void ValidateDateAndReference(DateOnly date, string reference)
     {
         if (date.Year < 1990 || date > DateOnly.FromDateTime(DateTime.UtcNow))
             throw new ValidationException("Enter an actual date, not a future date.");

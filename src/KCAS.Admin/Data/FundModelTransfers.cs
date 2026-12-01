@@ -11,6 +11,7 @@ namespace KCAS.Admin.Data;
 
 public sealed class FundModelPackage
 {
+    public const int CurrentVersion = 2;
     public int Version { get; set; } = 1;
     public string PackageId { get; set; } = Guid.NewGuid().ToString("N");
     public string SourceSystem { get; set; } = "";
@@ -20,9 +21,10 @@ public sealed class FundModelPackage
     public List<ModelFund> Funds { get; set; } = [];
     public List<ModelSecurity> Securities { get; set; } = [];
     public List<FundModelPackageRun> Runs { get; set; } = [];
+    public List<FundModelPackageHistory> History { get; set; } = [];
 }
 public sealed record FundModelPackageRun(string FundKey, int SourceFundId, long SourceRunId, ModelRun Run);
-public sealed record FundModelTransferExport(string PackageId, string FileName, int Funds, int Securities, int Runs);
+public sealed record FundModelTransferExport(string PackageId, string FileName, int Funds, int Securities, int Runs, int HistoryRecords);
 public sealed record FundModelTransferRow(string Kind, string Key, string Name, string Action);
 public sealed class FundModelTransferPreview
 {
@@ -31,6 +33,7 @@ public sealed class FundModelTransferPreview
     public List<string> Conflicts { get; } = [];
     public string Stamp { get; set; } = "";
     public bool CanApply => Conflicts.Count == 0;
+    internal Dictionary<long, long?> HistoryMap { get; } = [];
 }
 internal sealed record FundModelTransferBaseline(string SourceSystem, string Kind, string Key, string Digest);
 
@@ -74,7 +77,11 @@ public sealed class FundModelTransferService(IDbContextFactory<ApplicationDbCont
         var funds=(await db.ModelFunds.AsNoTracking().ToListAsync()).Where(f=>ids.Contains(f.Id)).OrderBy(f=>f.Key).ToList();
         Require(funds.Count==ids.Count,"A selected fund no longer exists.");
         var keys=funds.SelectMany(f=>FundModelJson.Read<List<ModelHolding>>(f.HoldingsJson)).Select(h=>h.Security).ToHashSet(StringComparer.Ordinal);
-        var package=new FundModelPackage {ExportedBy=actor,Reason=reason.Trim(),SourceSystem=Hash(new { machine=Environment.MachineName, source=db.Database.GetDbConnection().DataSource, database=db.Database.GetDbConnection().Database }),Funds=funds,
+        var fundKeys=funds.ToDictionary(f=>f.Id,f=>f.Key);
+        var records=(await FundModelTransferHistory.LoadAsync(db)).Where(e=>fundKeys.ContainsKey(e.FundId!.Value)).ToArray();
+        keys.UnionWith(records.SelectMany(e=>FundModelTransferHistory.SecurityKeys(FundModelTransferHistory.Read(e.Action,e.DetailJson))));
+        var package=new FundModelPackage {Version=FundModelPackage.CurrentVersion,ExportedBy=actor,Reason=reason.Trim(),SourceSystem=Hash(new { machine=Environment.MachineName, source=db.Database.GetDbConnection().DataSource, database=db.Database.GetDbConnection().Database }),Funds=funds,
+            History=records.Select(e=>new FundModelPackageHistory(fundKeys[e.FundId!.Value],e.Id,e.Action,e.Actor,e.AtUtc,e.DetailJson)).ToList(),
             Securities=(await db.ModelSecurities.AsNoTracking().OrderBy(s=>s.Key).ToListAsync()).Where(s=>keys.Contains(s.Key)).ToList()};
         if(includeRuns)
             foreach(var f in funds)
@@ -83,9 +90,9 @@ public sealed class FundModelTransferService(IDbContextFactory<ApplicationDbCont
         var encrypted=FundModelTransferEncryption.Encrypt(JsonSerializer.SerializeToUtf8Bytes(package,FundModelJson.Options),passphrase);
         var name=$"KCAS-fund-models-{DateTime.UtcNow:yyyyMMdd}-{package.PackageId}.kcas-fund-models";
         Directory.CreateDirectory(StorageRoot);await File.WriteAllBytesAsync(Path.Combine(StorageRoot,name),encrypted);
-        FundModelService.Audit(db,null,"FundModelPackageExported",actor,new {package.PackageId,name,package.Reason,funds=package.Funds.Select(f=>new{f.Key,f.Name}),runs=package.Runs.Count});
+        FundModelService.Audit(db,null,"FundModelPackageExported",actor,new {package.PackageId,package.Version,name,package.Reason,funds=package.Funds.Select(f=>new{f.Key,f.Name}),runs=package.Runs.Count,history=package.History.Count});
         await db.SaveChangesAsync();await tx.CommitAsync();
-        return new(package.PackageId,name,package.Funds.Count,package.Securities.Count,package.Runs.Count);
+        return new(package.PackageId,name,package.Funds.Count,package.Securities.Count,package.Runs.Count,package.History.Count);
     }
     public async Task<(Stream Content,string FileName)?> DownloadAsync(string id,ClaimsPrincipal user)
     {
@@ -118,6 +125,7 @@ public sealed class FundModelTransferService(IDbContextFactory<ApplicationDbCont
         var securities=await db.ModelSecurities.AsNoTracking().Where(MatchingKeys<ModelSecurity>(securityKeys)).ToListAsync();var runs=await db.ModelRuns.AsNoTracking().Where(MatchingKeys<ModelRun>(runKeys)).ToListAsync();
         var history=await db.ModelEvents.AsNoTracking().Where(e=>e.Action=="FundModelTransferBaseline").OrderBy(e=>e.Id).ToListAsync();
         var baselines=history.Select(e=>FundModelJson.Read<FundModelTransferBaseline>(e.DetailJson)).Where(b=>b.SourceSystem==p.SourceSystem).GroupBy(b=>(b.Kind,b.Key)).ToDictionary(g=>g.Key,g=>g.Last().Digest);
+        var registeredHistory=(await FundModelTransferHistory.LoadAsync(db)).ToLookup(e=>e.FundId!.Value);
         void Row(string kind,string key,string name,string? current,string incoming,string stamp) {
             baselines.TryGetValue((kind,key),out var baseline);var action=ActionFor(current,incoming,baseline);
             preview.Rows.Add(new(kind,key,name,action));stamps.Add(Hash(new{kind,key,current,stamp}));
@@ -129,12 +137,35 @@ public sealed class FundModelTransferService(IDbContextFactory<ApplicationDbCont
             if(funds.Any(t=>t.Key!=f.Key&&t.Name.Equals(f.Name,StringComparison.OrdinalIgnoreCase)))preview.Conflicts.Add($"Fund name '{f.Name}' already exists with another stable key. Resolve the identity before import.");
             Row("Fund",f.Key,f.Name,target is null?null:FundDigest(target),FundDigest(f),target?.Revision??"");
         }
+        foreach(var group in p.History.GroupBy(e=>(e.FundKey,e.Action))) {
+            var source=p.Funds.Single(f=>f.Key==group.Key.FundKey);
+            var target=funds.SingleOrDefault(f=>f.Key==source.Key);
+            var incoming=group.OrderBy(e=>e.SourceEventId).ToArray();
+            var current=target is null?[]:registeredHistory[target.Id].Where(e=>e.Action==group.Key.Action).ToArray();
+            var currentDigests=current.Select(e=>FundModelTransferHistory.Digest(e.Action,e.DetailJson)).ToArray();
+            var incomingDigests=incoming.Select(e=>FundModelTransferHistory.Digest(e.Action,e.DetailJson)).ToArray();
+            var overlap=Math.Min(current.Length,incoming.Length);
+            var kind=FundModelTransferHistory.Label(group.Key.Action);
+            var matches=currentDigests.Take(overlap).SequenceEqual(incomingDigests.Take(overlap));
+            var action=!matches?"Conflict":current.Length==0?"Create":current.Length<incoming.Length?"Add missing history":
+                current.Length>incoming.Length?"Keep additional live history":"Unchanged";
+            preview.Rows.Add(new(kind,source.Key,$"{source.Name}: {FundModelTransferHistory.Summary(incoming)}",action));
+            stamps.Add(Hash(new {source.Key,group.Key.Action,ids=current.Select(e=>e.Id),currentDigests}));
+            if(!matches) {
+                preview.Conflicts.Add($"{kind} for '{source.Name}' differs from live history. Existing live records will not be overwritten.");
+                continue;
+            }
+            for(var i=0;i<incoming.Length;i++)preview.HistoryMap.Add(incoming[i].SourceEventId,i<overlap?current[i].Id:null);
+        }
         foreach(var s in p.Securities) {
             var same=securities.Where(t=>t.Key.Equals(s.Key,StringComparison.OrdinalIgnoreCase)).ToList();Require(same.Count<=1,"Ambiguous security key on live.");var target=same.SingleOrDefault();
             if(target is not null&&target.Key!=s.Key)preview.Conflicts.Add($"Security key '{s.Key}' differs in case from live '{target.Key}'. Resolve the key before import.");
             Row("Security",s.Key,s.Name,target is null?null:SecurityDigest(target),SecurityDigest(s),target?.UpdatedUtc.ToString("O")??"");
             if(target is not null&&SecurityDigest(target)!=SecurityDigest(s)) {
-                var outside=funds.Where(f=>!p.Funds.Any(incoming=>incoming.Key==f.Key)&&FundModelJson.Read<List<ModelHolding>>(f.HoldingsJson).Any(h=>h.Security==target.Key)).Select(f=>f.Name).ToList();
+                var outside=funds.Where(f=>!p.Funds.Any(incoming=>incoming.Key==f.Key)&&
+                    (FundModelJson.Read<List<ModelHolding>>(f.HoldingsJson).Any(h=>h.Security==target.Key)||
+                     registeredHistory[f.Id].Any(e=>FundModelTransferHistory.SecurityKeys(FundModelTransferHistory.Read(e.Action,e.DetailJson)).Contains(target.Key,StringComparer.Ordinal))))
+                    .Select(f=>f.Name).ToList();
                 if(outside.Count>0)preview.Conflicts.Add($"Shared security '{s.Key}' also belongs to {string.Join(", ",outside)}. Include those funds or reconcile the shared history before changing it.");
             }
         }
@@ -171,19 +202,35 @@ public sealed class FundModelTransferService(IDbContextFactory<ApplicationDbCont
             map[source.Key]=target;Baseline("Fund",source.Key,FundDigest(source));
         }
         await db.SaveChangesAsync();
+        var historyMap=new List<(long SourceId, long? ExistingId, ModelEvent? Added)>();
+        foreach(var item in p.History.OrderBy(e=>e.SourceEventId)) {
+            var existing=preview.HistoryMap[item.SourceEventId];
+            ModelEvent? added=null;
+            if(existing is null) {
+                var target=map[item.FundKey];
+                added=new ModelEvent {FundId=target.Id,Action=item.Action,Actor=item.Actor,AtUtc=item.AtUtc,DetailJson=item.DetailJson};
+                db.ModelEvents.Add(added);
+                target.Revision=Guid.NewGuid().ToString("N");
+                target.UpdatedUtc=DateTime.UtcNow;
+                changed++;
+            }
+            historyMap.Add((item.SourceEventId,existing,added));
+        }
+        if(historyMap.Any(h=>h.Added is not null))await db.SaveChangesAsync();
         var runMap=new List<object>();
         foreach(var item in p.Runs) {
             var run=await db.ModelRuns.SingleOrDefaultAsync(r=>r.Key==item.Run.Key);
             if(run is null) {run=FundModelJson.Read<ModelRun>(FundModelJson.Write(item.Run));run.Id=0;run.FundId=map[item.FundKey].Id;run.CancelRequested=false;db.ModelRuns.Add(run);changed++;await db.SaveChangesAsync();}
             runMap.Add(new{item.SourceFundId,item.SourceRunId,liveFundId=run.FundId,liveRunId=run.Id,run.Key});
         }
-        FundModelService.Audit(db,null,"FundModelPackageApplied",actor,new{p.PackageId,p.SourceSystem,p.ExportedBy,p.CreatedUtc,reason,changed,runMap});
+        FundModelService.Audit(db,null,"FundModelPackageApplied",actor,new{p.PackageId,p.Version,p.SourceSystem,p.ExportedBy,p.CreatedUtc,reason,changed,runMap,
+            historyMap=historyMap.Select(h=>new{sourceEventId=h.SourceId,liveEventId=h.ExistingId??h.Added!.Id})});
         await db.SaveChangesAsync();await tx.CommitAsync();return changed;
     }
 
     internal static void Validate(FundModelPackage p)
     {
-        Require(p.Version==1&&Guid.TryParseExact(p.PackageId,"N",out _)&&Regex.IsMatch(p.SourceSystem,"^[A-F0-9]{64}$"),"Unsupported fund modelling package version or identity.");
+        Require(p.Version is 1 or FundModelPackage.CurrentVersion&&Guid.TryParseExact(p.PackageId,"N",out _)&&Regex.IsMatch(p.SourceSystem,"^[A-F0-9]{64}$"),"Unsupported fund modelling package version or identity.");
         Require(!string.IsNullOrWhiteSpace(p.ExportedBy)&&p.ExportedBy.Length<=256&&!string.IsNullOrWhiteSpace(p.Reason)&&p.Reason.Length<=2000,"Missing export provenance.");
         Require(p.Funds.Count is >0 and <=25&&p.Securities.Count<=1500&&p.Runs.Count<=500,"Package record limits exceeded.");
         Require(p.Funds.Select(f=>f.Key).Distinct(StringComparer.OrdinalIgnoreCase).Count()==p.Funds.Count&&p.Securities.Select(s=>s.Key).Distinct(StringComparer.OrdinalIgnoreCase).Count()==p.Securities.Count&&p.Runs.Select(r=>r.Run.Key).Distinct(StringComparer.OrdinalIgnoreCase).Count()==p.Runs.Count,"Duplicate stable keys in package.");
@@ -198,6 +245,17 @@ public sealed class FundModelTransferService(IDbContextFactory<ApplicationDbCont
             foreach(var h in holdings)Require(p.Securities.Any(s=>s.Key==h.Security)&&double.IsFinite(h.Value)&&h.Value>=0&&double.IsFinite(h.Minimum)&&double.IsFinite(h.Maximum)&&h.Minimum>=0&&h.Minimum<=h.Maximum&&h.Maximum<=1,"Holding has invalid limits or missing security.");
             var scenarios=FundModelJson.Read<List<ModelScenario>>(f.ScenariosJson);Require(scenarios.Count<=30&&scenarios.Select(s=>s.Name).Distinct().Count()==scenarios.Count,"Invalid saved scenarios.");
             foreach(var scenario in scenarios)ValidateScenario(scenario);
+        }
+        Require(p.History.Count<=5000&&(p.Version!=1||p.History.Count==0)&&
+            p.History.Select(e=>e.SourceEventId).Distinct().Count()==p.History.Count,"Invalid or excessive fund history records.");
+        var fundByKey=p.Funds.ToDictionary(f=>f.Key,StringComparer.Ordinal);
+        var registered=p.Securities.ToDictionary(s=>s.Key,s=>s.Currency,StringComparer.Ordinal);
+        foreach(var item in p.History) {
+            Require(item.SourceEventId>0&&!string.IsNullOrWhiteSpace(item.Actor)&&item.Actor.Length<=256&&
+                item.AtUtc.Year>=1990&&item.AtUtc<DateTime.UtcNow.AddDays(1)&&item.DetailJson.Length<=3_000_000,
+                "Invalid fund history provenance or size.");
+            Require(fundByKey.TryGetValue(item.FundKey,out var fund),"Fund history is missing its source fund.");
+            FundModelTransferHistory.Validate(fund!,FundModelTransferHistory.Read(item.Action,item.DetailJson),registered);
         }
         foreach(var item in p.Runs) {
             var r=item.Run;Require(p.Funds.Any(f=>f.Key==item.FundKey)&&r.State=="Complete"&&Regex.IsMatch(r.Key,"^[A-Za-z0-9_-]{1,64}$")&&r.Actor.Length<=256&&r.Progress.Length<=400&&r.Fingerprint==FundModelService.Hash(r.InputJson),"Invalid completed run identity or fingerprint.");

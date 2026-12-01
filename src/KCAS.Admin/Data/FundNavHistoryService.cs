@@ -11,7 +11,7 @@ public sealed record FundNavHistoryRecord(long Id, FundNavHistoryRow[] Rows);
 
 public sealed class FundNavHistoryService(IDbContextFactory<ApplicationDbContext> factory)
 {
-    private const string Saved = "FundNavHistorySaved";
+    internal const string Saved = "FundNavHistorySaved";
 
     public async Task<FundNavHistoryRecord?> LoadAsync(int fundId, ClaimsPrincipal principal)
     {
