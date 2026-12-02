@@ -134,12 +134,7 @@ public sealed class IalMonthlyBalanceService(IDbContextFactory<ApplicationDbCont
     {
         await using var db = await factory.CreateDbContextAsync();
         await FundModelTransferService.AuthorizeAsync(db, user);
-        var json = await db.ModelEvents.AsNoTracking().Where(e => e.Id == id && e.Action == Category)
-            .Select(e => e.DetailJson).SingleOrDefaultAsync();
-        if (json is null) return null;
-        var receipt = FundModelJson.Read<IalImportReceipt>(json);
-        if (!receipt.LegacyReady) return null;
-        return (IalMonthlyStatement.LegacyBundle(receipt.Date, receipt.Rows, receipt.References), receipt.Date);
+        return await IalLegacyExportService.DownloadAsync(db, id);
     }
 
     internal static Task<bool> HasAppliedAsync(ApplicationDbContext db, CancellationToken ct = default) =>
@@ -287,7 +282,7 @@ public sealed class IalMonthlyBalanceService(IDbContextFactory<ApplicationDbCont
         if (match.HasHeldPolicies || match.Matches.Length == 0)
             legacy.Add("No KanaanClients bundle for partial or empty batches. The legacy upload replaces the whole provider balance set.");
         if (match.PolicyChanges.Any(p => p.AbsenceDecision is not null))
-            legacy.Add("No KanaanClients replacement bundle while a recorded absence still needs closure confirmation.");
+            legacy.Add("A recorded absence requires explicit confirmation in the KanaanClients export review after applying this batch.");
         if (new[] { "MG Price", "EO Price", "SO Price" }
             .Any(name => !sameDate.Any(r => r.Name == name)))
             legacy.Add("Supply same-date MG, EO and SO prices for the KanaanClients bundle.");

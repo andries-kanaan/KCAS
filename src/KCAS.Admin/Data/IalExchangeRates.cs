@@ -7,7 +7,7 @@ namespace KCAS.Admin.Data;
 
 public sealed record IalFxQuote(decimal Value, DateOnly ObservedOn, string Source, string? SourceUrl = null,
     string? OverrideReason = null, decimal? UsdZarLeg = null, decimal? GbpUsdLeg = null,
-    decimal? EurZarLeg = null, decimal? EurGbpLeg = null);
+    decimal? EurZarLeg = null, decimal? EurGbpLeg = null, decimal? EurUsdLeg = null);
 public sealed record IalFxOverride(decimal? Value, DateOnly? ObservedOn, string Source, string Reason);
 
 public sealed class IalExchangeRates(IHttpClientFactory clients, IMemoryCache cache, ILogger<IalExchangeRates>? logger = null)
@@ -17,35 +17,38 @@ public sealed class IalExchangeRates(IHttpClientFactory clients, IMemoryCache ca
     internal const string OfficialSource = "Federal Reserve H.10 via FRED (New York noon)";
     internal const string SeriesUrl = "https://fred.stlouisfed.org/series/DEXSFUS";
     internal const string EcbSource = "ECB euro reference rates (GBP/ZAR fallback)";
+    internal const string EcbUsdSource = "ECB euro reference rates (USD/ZAR fallback)";
     private const string EcbRatesUrl = "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html";
     private const int LookbackDays = 4;
 
     public async Task<IalFxQuote> FindAsync(DateOnly asOf, bool sterling = false)
     {
-        if (!sterling) return SelectUsd(await FetchAsync(asOf, "DEXSFUS"), asOf);
-        var fallbackKey = $"IalExchangeRates:ECB:GBPZAR:{asOf:yyyy-MM-dd}";
+        var currency = sterling ? "GBP" : "USD";
+        var pair = $"{currency}/ZAR";
+        var fallbackKey = $"IalExchangeRates:ECB:{currency}ZAR:{asOf:yyyy-MM-dd}";
         if (cache.TryGetValue<IalFxQuote>(fallbackKey, out var cached) && cached is not null) return cached;
         try
         {
             var usd = await FetchAsync(asOf, "DEXSFUS");
+            if (!sterling) return SelectUsd(usd);
             var gbp = await FetchAsync(asOf, "DEXUSUK");
             return Cross(usd, gbp, asOf);
         }
         catch (ValidationException ex)
         {
-            logger?.LogWarning(ex, "FRED GBP/ZAR lookup failed for {StatementDate}; checking ECB", asOf);
+            logger?.LogWarning(ex, "FRED {CurrencyPair} lookup failed for {StatementDate}; checking ECB", pair, asOf);
         }
         try
         {
-            var uri = FormattableString.Invariant($"https://data-api.ecb.europa.eu/service/data/EXR/D.GBP+ZAR.EUR.SP00.A?startPeriod={asOf.AddDays(-LookbackDays):yyyy-MM-dd}&endPeriod={asOf:yyyy-MM-dd}&format=csvdata");
-            var quote = ParseEcb(await DownloadAsync(uri), asOf);
+            var uri = FormattableString.Invariant($"https://data-api.ecb.europa.eu/service/data/EXR/D.{currency}+ZAR.EUR.SP00.A?startPeriod={asOf.AddDays(-LookbackDays):yyyy-MM-dd}&endPeriod={asOf:yyyy-MM-dd}&format=csvdata");
+            var quote = ParseEcb(await DownloadAsync(uri), asOf, sterling);
             cache.Set(fallbackKey, quote, TimeSpan.FromMinutes(5));
             return quote;
         }
         catch (Exception ex) when (IsDownloadFailure(ex) || ex is ValidationException)
         {
-            logger?.LogWarning(ex, "ECB GBP/ZAR fallback failed for {StatementDate}", asOf);
-            throw new ValidationException("GBP/ZAR is unavailable from both FRED and the ECB for the statement date window. Retry or enter a sourced override.");
+            logger?.LogWarning(ex, "ECB {CurrencyPair} fallback failed for {StatementDate}", pair, asOf);
+            throw new ValidationException($"{pair} is unavailable from both FRED and the ECB for the statement date window. Retry or enter a sourced override.");
         }
     }
 
@@ -80,9 +83,9 @@ public sealed class IalExchangeRates(IHttpClientFactory clients, IMemoryCache ca
     private static bool IsDownloadFailure(Exception ex) =>
         ex is HttpRequestException or OperationCanceledException or IOException or MalformedLineException;
 
-    internal static IalFxQuote Parse(string text, DateOnly asOf) => SelectUsd(Observations(text, asOf, "DEXSFUS"), asOf);
+    internal static IalFxQuote Parse(string text, DateOnly asOf) => SelectUsd(Observations(text, asOf, "DEXSFUS"));
 
-    private static IalFxQuote SelectUsd(Dictionary<DateOnly, decimal> rates, DateOnly asOf)
+    private static IalFxQuote SelectUsd(Dictionary<DateOnly, decimal> rates)
     {
         if (rates.Count == 0) throw new ValidationException("No USD/ZAR observation was published in the allowed date window.");
         var date = rates.Keys.Max();
@@ -101,7 +104,7 @@ public sealed class IalExchangeRates(IHttpClientFactory clients, IMemoryCache ca
             "https://fred.stlouisfed.org/series/DEXUSUK", UsdZarLeg: usd[date], GbpUsdLeg: gbp[date]);
     }
 
-    internal static IalFxQuote ParseEcb(string text, DateOnly asOf)
+    internal static IalFxQuote ParseEcb(string text, DateOnly asOf, bool sterling = true)
     {
         using var parser = new TextFieldParser(new StringReader(text.TrimStart('\uFEFF'))) { TextFieldType = FieldType.Delimited };
         parser.SetDelimiters(",");
@@ -111,7 +114,9 @@ public sealed class IalExchangeRates(IHttpClientFactory clients, IMemoryCache ca
         var valueIndex = Array.IndexOf(header, "OBS_VALUE");
         if (keyIndex < 0 || dateIndex < 0 || valueIndex < 0 || header.Distinct().Count() != header.Length)
             throw new ValidationException("ECB exchange-rate data returned an unexpected format.");
-        var gbp = new Dictionary<DateOnly, decimal>();
+        var currency = sterling ? "GBP" : "USD";
+        var baseKey = $"EXR.D.{currency}.EUR.SP00.A";
+        var baseRates = new Dictionary<DateOnly, decimal>();
         var zar = new Dictionary<DateOnly, decimal>();
         while (!parser.EndOfData)
         {
@@ -121,8 +126,8 @@ public sealed class IalExchangeRates(IHttpClientFactory clients, IMemoryCache ca
                 throw new ValidationException("ECB exchange-rate data returned an invalid observation.");
             var series = row[keyIndex] switch
             {
-                "EXR.D.GBP.EUR.SP00.A" => gbp,
                 "EXR.D.ZAR.EUR.SP00.A" => zar,
+                var key when key == baseKey => baseRates,
                 _ => throw new ValidationException("ECB exchange-rate data returned an unexpected series.")
             };
             if (date > asOf || date < asOf.AddDays(-LookbackDays) || row[valueIndex] is "" or ".") continue;
@@ -130,11 +135,12 @@ public sealed class IalExchangeRates(IHttpClientFactory clients, IMemoryCache ca
                 rate is < 0.001m or > 1000m || !series.TryAdd(date, rate))
                 throw new ValidationException("ECB exchange-rate data returned an invalid or duplicate rate.");
         }
-        var common = gbp.Keys.Intersect(zar.Keys).ToArray();
-        if (common.Length == 0) throw new ValidationException("No common GBP and ZAR observation date was published by the ECB in the allowed window.");
+        var common = baseRates.Keys.Intersect(zar.Keys).ToArray();
+        if (common.Length == 0) throw new ValidationException($"No common {currency} and ZAR observation date was published by the ECB in the allowed window.");
         var observed = common.Max();
-        var cross = decimal.Round(zar[observed] / gbp[observed], 8, MidpointRounding.AwayFromZero);
-        return new(cross, observed, EcbSource, EcbRatesUrl, EurZarLeg: zar[observed], EurGbpLeg: gbp[observed]);
+        var cross = decimal.Round(zar[observed] / baseRates[observed], 8, MidpointRounding.AwayFromZero);
+        return new(cross, observed, sterling ? EcbSource : EcbUsdSource, EcbRatesUrl, EurZarLeg: zar[observed],
+            EurGbpLeg: sterling ? baseRates[observed] : null, EurUsdLeg: sterling ? null : baseRates[observed]);
     }
 
     private static Dictionary<DateOnly, decimal> Observations(string text, DateOnly asOf, string series)

@@ -1,0 +1,179 @@
+@page "/investments/monthly-balance-import/kanaanclients-export"
+@page "/investments/monthly-balance-import/{BatchId:long}/kanaanclients-export"
+@rendermode InteractiveServer
+@attribute [Authorize(Policy = KcasPolicies.AdministratorOnly)]
+@using System.ComponentModel.DataAnnotations
+@using KCAS.Admin.Data
+@inject AuthenticationStateProvider Authentication
+@inject IalLegacyExportService Exports
+
+<PageTitle>KanaanClients IAL export</PageTitle>
+<div class="page-header">
+    <h1>KanaanClients IAL export</h1>
+    <a class="btn btn-outline-secondary" href="/investments/monthly-balance-import">Monthly balance import</a>
+</div>
+
+@if (error is not null)
+{
+    <div class="alert alert-danger" role="alert">@error</div>
+}
+
+@if (review is { } current)
+{
+    <section class="work-area">
+        <h2>@current.Date.ToString("dd MMM yyyy")</h2>
+        <p>Applied batch #@current.BatchId &middot; @current.StatementHoldings holding rows &middot; @current.SourceFileName</p>
+        <p class="alert alert-warning">Importing this bundle in KanaanClients replaces its IAL balances. Preparing it does not change KCAS balances.</p>
+        <fieldset disabled="@busy">
+            <label for="ial-export-prices" class="form-label">Same-date MG, EO and SO price CSVs</label>
+            <InputFile id="ial-export-prices" class="form-control" accept=".csv" multiple OnChange="SelectPrices" />
+            @if (prices.Length > 0)
+            {
+                <p class="mt-2 mb-0">Selected: @string.Join(", ", prices.Select(price => price.Name))</p>
+            }
+
+            @if (current.Absences.Length > 0)
+            {
+                <h3 class="h5 mt-3">Policies not listed on the statement</h3>
+                @foreach (var policy in current.Absences)
+                {
+                    var id = $"ial-export-zero-{policy.Policy}";
+                    <div class="form-check" @key="policy.Policy">
+                        <input class="form-check-input" id="@id" type="checkbox" checked="@accepted.Contains(policy.Policy)"
+                               @onchange="args => SetZero(policy.Policy, args.Value is true)" />
+                        <label class="form-check-label" for="@id">
+                            @policy.Policy (@policy.Client): export @policy.Currency 0 on @current.Date.ToString("dd MMM yyyy"), not a surrender
+                        </label>
+                    </div>
+                }
+            }
+
+            <button type="button" class="btn btn-outline-primary mt-3" @onclick="ReviewAsync">Review export</button>
+        </fieldset>
+    </section>
+
+    <section class="work-area">
+        <h2>Export review</h2>
+        @if (dirty)
+        {
+            <p role="status">Review the updated selection before preparing or downloading the export.</p>
+        }
+        else
+        {
+            @foreach (var blocker in current.Blockers)
+            {
+                <p class="alert alert-warning">@blocker</p>
+            }
+            @if (current.References.Length > 0)
+            {
+                <div class="table-responsive">
+                    <table class="table">
+                        <thead><tr><th scope="col">Reference</th><th scope="col">Date observed</th><th scope="col">Value</th></tr></thead>
+                        <tbody>
+                            @foreach (var reference in current.References)
+                            {
+                                <tr><th scope="row">@reference.Name</th><td>@reference.Date.ToString("dd MMM yyyy")</td><td>@reference.Value</td></tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+            @if (current.CanDownload)
+            {
+                @if (current.PreparedAtUtc is DateTime prepared)
+                {
+                    <p role="status">Prepared by @current.PreparedBy on @prepared.ToString("dd MMM yyyy HH:mm 'UTC'").</p>
+                }
+                <a class="btn btn-primary" href="@($"/investments/monthly-balance-import/{current.BatchId}/kanaanclients.zip")">
+                    <i class="bi bi-download" aria-hidden="true"></i> Download KanaanClients ZIP
+                </a>
+            }
+            else if (current.Blockers.Length == 0)
+            {
+                <fieldset disabled="@busy">
+                    <label class="form-label" for="ial-export-reason">Export review reason</label>
+                    <textarea id="ial-export-reason" class="form-control mb-3" rows="2" maxlength="2000" @bind="reason" @bind:event="oninput"></textarea>
+                    <button type="button" class="btn btn-primary" disabled="@string.IsNullOrWhiteSpace(reason)" @onclick="PrepareAsync">Prepare replacement ZIP</button>
+                </fieldset>
+            }
+        }
+    </section>
+}
+else if (!busy && error is null)
+{
+    <p>No applied IAL batch was found.</p>
+}
+
+@code {
+    [Parameter] public long? BatchId { get; set; }
+
+    private IalLegacyExportPreview? review;
+    private IalReference[] prices = [];
+    private readonly HashSet<string> accepted = new(StringComparer.OrdinalIgnoreCase);
+    private string reason = "";
+    private string? error;
+    private bool busy;
+    private bool dirty;
+
+    protected override Task OnParametersSetAsync() => Attempt(async () =>
+    {
+        review = null;
+        prices = [];
+        reason = "";
+        dirty = false;
+        accepted.Clear();
+        review = await Exports.ReviewAsync(BatchId, null, null, (await Authentication.GetAuthenticationStateAsync()).User);
+        accepted.UnionWith(review?.AcceptedZeroPolicies ?? []);
+    });
+
+    private Task SelectPrices(InputFileChangeEventArgs args) => Attempt(async () =>
+    {
+        dirty = true;
+        prices = [];
+        var files = new List<IalReference>();
+        foreach (var file in args.GetMultipleFiles(5))
+        {
+            await using var stream = file.OpenReadStream(8192);
+            using var buffer = new MemoryStream();
+            await stream.CopyToAsync(buffer);
+            files.Add(IalMonthlyStatement.ReadReference(file.Name, buffer.ToArray()));
+        }
+        prices = files.ToArray();
+    });
+
+    private void SetZero(string policy, bool include)
+    {
+        if (include) accepted.Add(policy);
+        else accepted.Remove(policy);
+        dirty = true;
+    }
+
+    private Task ReviewAsync() => Attempt(async () =>
+    {
+        review = await Exports.ReviewAsync(review!.BatchId, prices, accepted.ToArray(),
+            (await Authentication.GetAuthenticationStateAsync()).User);
+        dirty = false;
+    });
+
+    private Task PrepareAsync() => Attempt(async () =>
+    {
+        if (review is null || dirty) return;
+        review = await Exports.PrepareAsync(review.BatchId, prices, accepted.ToArray(), review.Stamp, reason,
+            (await Authentication.GetAuthenticationStateAsync()).User);
+        prices = [];
+        reason = "";
+    });
+
+    private async Task Attempt(Func<Task> operation)
+    {
+        if (busy) return;
+        busy = true;
+        error = null;
+        try { await operation(); }
+        catch (Exception ex) when (ex is ValidationException or IOException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            error = ex.Message;
+        }
+        finally { busy = false; }
+    }
+}
