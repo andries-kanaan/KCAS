@@ -128,13 +128,16 @@ public static class IalMonthlyStatement
         return new(name, Date(fields[0]), value);
     }
 
-    public static byte[] LegacyBundle(DateOnly date, IEnumerable<IalBalanceRow> rows, IEnumerable<IalReference> references)
+    public static byte[] LegacyBundle(DateOnly date, IEnumerable<IalBalanceRow> rows, IEnumerable<IalReference> references,
+        IEnumerable<IalBalanceMap>? statementZeros = null)
     {
         using var output = new MemoryStream();
         using (var archive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
         {
             using (var csv = new StreamWriter(archive.CreateEntry("moriah global.csv").Open(), Utf8))
-                foreach (var row in rows.OrderBy(x => x.Map.CompanyCode).ThenBy(x => x.Map.Fund))
+                foreach (var row in rows.Select(row => (row.Map, row.Native))
+                    .Concat((statementZeros ?? []).Select(map => (Map: map, Native: 0m)))
+                    .OrderBy(row => row.Map.CompanyCode).ThenBy(row => row.Map.Fund))
                 {
                     var m = row.Map;
                     csv.WriteLine(string.Join(",", new[] { m.CompanyCode, m.Account, m.LegacyClientId.ToString(Invariant), m.Name, m.Fund,

@@ -10,6 +10,7 @@
 <div class="page-header">
     <h1>Monthly balance import</h1>
     <div class="d-flex flex-wrap gap-2">
+        <a class="btn btn-outline-primary" href="/investments/monthly-balance-import/kanaanclients-export">Prepare KanaanClients export</a>
         <a class="btn btn-outline-secondary" href="/investments/monthly-balance-history">IAL balance history</a>
         <a class="btn btn-outline-secondary" href="/investments/summary">Investment summary</a>
     </div>
@@ -19,6 +20,7 @@
 {
     <div class="alert alert-success" role="status">IAL batch #@batchId recorded in KCAS.</div>
     @FollowUps(savedFollowUps)
+    <a class="btn btn-outline-primary mb-3" href="@($"/investments/monthly-balance-import/{batchId}/kanaanclients-export")">Review KanaanClients export</a>
     @if (legacyReady)
     {
         <a class="btn btn-outline-primary mb-3" href="@($"/investments/monthly-balance-import/{batchId}/kanaanclients.zip")">
@@ -107,7 +109,7 @@
         {
             <p role="status">This statement was already applied as batch #@imported.</p>
             @FollowUps(p.SavedPolicies ?? [])
-            <a class="btn btn-outline-secondary" href="@($"/investments/monthly-balance-import/{imported}/kanaanclients.zip")">Download bundle if available</a>
+            <a class="btn btn-outline-primary" href="@($"/investments/monthly-balance-import/{imported}/kanaanclients-export")">Review KanaanClients export</a>
         }
         else
         {

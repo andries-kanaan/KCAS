@@ -92,6 +92,7 @@ builder.Services.AddScoped<ClientBraRiskReportService>();
 builder.Services.AddScoped<ClientVisibilityService>();
 builder.Services.AddScoped<InvestmentSummaryService>();
 builder.Services.AddScoped<IalMonthlyBalanceService>();
+builder.Services.AddScoped<IalLegacyExportService>();
 builder.Services.AddScoped<IalBalanceHistory>();
 builder.Services.AddScoped<IalExchangeRates>();
 builder.Services.AddHttpClient("IalOfficialExchangeRates", http => http.Timeout = TimeSpan.FromSeconds(8));

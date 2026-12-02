@@ -309,6 +309,12 @@ public class IalMonthlyBalanceWorkflowTests(KcasWebApplicationFactory factory)
             var opening = await history.FindAsync(prior.Months[^1].Id, client.Id, tag + "Absent", actor);
             Assert.Equal(1800m, Assert.Single(opening.Holdings).Zar);
             Assert.Null(await import.LegacyBundleAsync(batch.Value, actor));
+            var export = scope.ServiceProvider.GetRequiredService<IalLegacyExportService>();
+            var exportReview = (await export.ReviewAsync(batch.Value,
+                [new("MG Price", date, 1m), new("EO Price", date, 1m), new("SO Price", date, 1m)],
+                [tag + "Absent"], actor))!;
+            Assert.Contains(exportReview.Blockers, issue => issue.Contains("Held policies"));
+            Assert.False(exportReview.CanDownload);
             var receipt = await import.PreviewAsync(request, actor);
             Assert.Contains(receipt.SavedPolicies!, policy => policy.Account == tag + "Absent" && policy.AbsenceDecision is not null);
         }
