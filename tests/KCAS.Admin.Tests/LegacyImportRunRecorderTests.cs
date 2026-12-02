@@ -275,6 +275,24 @@ public sealed class LegacyImportRunRecorderTests(KcasWebApplicationFactory facto
         Assert.True(await db.LegacySourceSnapshots.AnyAsync(item => item.SourceTable == "tbl_client" && item.SourceId == 902001));
 
         db.ChangeTracker.Clear();
+        var batch = new ModelEvent { Action = IalMonthlyBalanceService.Category, Actor = "Synthetic", AtUtc = DateTime.UtcNow };
+        db.ModelEvents.Add(batch);
+        db.ClientFundValuations.AddRange(
+            new ClientFundValuation { ClientId = client.Id, LegacyFundId = 902101, FundName = "Native IAL",
+                CompanyDescription = IalMonthlyStatement.Provider, Administrator = IalMonthlyStatement.Administrator },
+            new ClientFundValuation { ClientId = client.Id, LegacyFundId = 902102, FundName = "Other provider" });
+        await db.SaveChangesAsync();
+        try
+        {
+            await LegacyImportWebService.DeleteImportedFundValuationDataAsync(db, CancellationToken.None);
+            Assert.True(await db.ClientFundValuations.AnyAsync(item => item.LegacyFundId == 902101));
+            Assert.False(await db.ClientFundValuations.AnyAsync(item => item.LegacyFundId == 902102));
+        }
+        finally
+        {
+            db.ChangeTracker.Clear();
+            await db.ModelEvents.Where(e => e.Id == batch.Id).ExecuteDeleteAsync();
+        }
         db.ClientFundValuations.RemoveRange(db.ClientFundValuations.Where(item => item.ClientId == client.Id));
         db.LegacySourceSnapshots.RemoveRange(db.LegacySourceSnapshots.Where(item => item.SourceId == 902001));
         db.Clients.RemoveRange(db.Clients.Where(item => item.LegacyClientId == 902001));

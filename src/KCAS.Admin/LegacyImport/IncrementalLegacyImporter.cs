@@ -602,6 +602,9 @@ public sealed class IncrementalLegacyImporter(
         var failures = 0;
         var seen = new HashSet<int>();
         var existing = await db.ClientFundValuations.ToDictionaryAsync(item => item.LegacyFundId);
+        var protectIal = await IalMonthlyBalanceService.HasAppliedAsync(db);
+        var nativeIds = protectIal ? existing.Values.Where(v => IalMonthlyBalanceService.Owns(v.CompanyDescription, v.Administrator))
+            .Select(v => v.LegacyFundId).ToHashSet() : [];
 
         await foreach (var sourceRow in ReadRowsAsync("tbl_fund"))
         {
@@ -623,11 +626,14 @@ public sealed class IncrementalLegacyImporter(
 
             var targetClientId = clientTargets.GetValueOrDefault(parentId.Value);
             var mapped = LegacyFundValuationImportMapper.Map(sourceRow, targetClientId ?? 0, recorder.Run.StartedAtUtc);
+            if (protectIal && (nativeIds.Contains(sourceId.Value) || IalMonthlyBalanceService.Owns(mapped.CompanyDescription, mapped.Administrator)))
+                continue;
             StageSimple("tbl_fund", sourceId.Value, payload, existing.GetValueOrDefault(sourceId.Value), item => item.PayloadJson,
                 nameof(ClientFundValuation), mapped, () => targetClientId.HasValue, item => db.ClientFundValuations.Add(item),
                 LegacyFundValuationImportMapper.ApplyUpdatedValues, item => item.Id, ReadDateTime(sourceRow, "date_updated"));
         }
 
+        if (protectIal) foreach (var id in nativeIds) existing.Remove(id);
         StageMissing(existing, seen, "tbl_fund", item => item.PayloadJson, item => item.Id, nameof(ClientFundValuation));
         await db.SaveChangesAsync();
         return failures;

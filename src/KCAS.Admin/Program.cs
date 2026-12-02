@@ -91,6 +91,10 @@ builder.Services.AddScoped<ClientOnboardingService>();
 builder.Services.AddScoped<ClientBraRiskReportService>();
 builder.Services.AddScoped<ClientVisibilityService>();
 builder.Services.AddScoped<InvestmentSummaryService>();
+builder.Services.AddScoped<IalMonthlyBalanceService>();
+builder.Services.AddScoped<IalBalanceHistory>();
+builder.Services.AddScoped<IalExchangeRates>();
+builder.Services.AddHttpClient("IalOfficialExchangeRates", http => http.Timeout = TimeSpan.FromSeconds(8));
 builder.Services.AddScoped<FundModelService>();
 builder.Services.AddScoped<FundValuationService>();
 builder.Services.AddScoped<FundWrapAllocationService>();
@@ -462,6 +466,22 @@ app.MapGet("/investments/performance-fees/submission.zip", async Task<IResult> (
     catch (UnauthorizedAccessException) { return Results.Forbid(); }
     catch (System.ComponentModel.DataAnnotations.ValidationException ex) { return Results.BadRequest(ex.Message); }
 }).RequireAuthorization(KcasPermissions.InvestmentsManage);
+
+app.MapGet("/investments/monthly-balance-import/{id:long}/kanaanclients.zip", async Task<IResult> (
+    long id, HttpContext context, IalMonthlyBalanceService imports) =>
+{
+    try
+    {
+        var bundle = await imports.LegacyBundleAsync(id, context.User);
+        return bundle is { } file
+            ? Results.File(file.Bytes, "application/zip", $"IAL-KanaanClients-{file.Date:yyyy-MM-dd}.zip")
+            : Results.NotFound();
+    }
+    catch (UnauthorizedAccessException)
+    {
+        return Results.Forbid();
+    }
+}).RequireAuthorization(KcasPolicies.AdministratorOnly);
 
 app.MapGet("/investments/summary.csv", async Task<IResult> (
     HttpContext context,

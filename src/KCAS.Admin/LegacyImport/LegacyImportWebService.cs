@@ -840,6 +840,10 @@ public sealed class LegacyImportWebService(
             case "tbl_fund":
                 var fund = await db.ClientFundValuations.SingleAsync(item => item.LegacyFundId == row.SourceId, cancellationToken);
                 var mappedFund = LegacyFundValuationImportMapper.Map(values, fund.ClientId, DateTime.UtcNow);
+                if ((IalMonthlyBalanceService.Owns(fund.CompanyDescription, fund.Administrator) ||
+                     IalMonthlyBalanceService.Owns(mappedFund.CompanyDescription, mappedFund.Administrator)) &&
+                    await IalMonthlyBalanceService.HasAppliedAsync(db, cancellationToken))
+                    throw new InvalidOperationException("IAL balances are maintained through Monthly balance import.");
                 LegacyFundValuationImportMapper.ApplyUpdatedValues(fund, mappedFund);
                 break;
 
@@ -1306,6 +1310,9 @@ public sealed class LegacyImportWebService(
         {
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
 
+            if (await IalMonthlyBalanceService.HasAppliedAsync(db, cancellationToken))
+                throw new InvalidOperationException("A legacy reset would remove native IAL balance records or their audit. Use a scoped refresh instead.");
+
             await DeleteImportHistoryAsync(db, cancellationToken);
             await DeleteComplianceOperationalDataAsync(db, cancellationToken);
 
@@ -1377,7 +1384,16 @@ public sealed class LegacyImportWebService(
     internal static async Task DeleteImportedFundValuationDataAsync(ApplicationDbContext db, CancellationToken cancellationToken)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        await db.Database.ExecuteSqlRawAsync("DELETE FROM `ClientFundValuations`;", cancellationToken);
+        if (await IalMonthlyBalanceService.HasAppliedAsync(db, cancellationToken))
+        {
+            await db.ClientFundValuations.Where(v => v.CompanyDescription == null || v.Administrator == null ||
+                v.CompanyDescription != IalMonthlyStatement.Provider || v.Administrator != IalMonthlyStatement.Administrator)
+                .ExecuteDeleteAsync(cancellationToken);
+        }
+        else
+        {
+            await db.Database.ExecuteSqlRawAsync("DELETE FROM `ClientFundValuations`;", cancellationToken);
+        }
         await db.Database.ExecuteSqlRawAsync("DELETE FROM `LegacySourceSnapshots` WHERE `SourceTable` = 'tbl_fund';", cancellationToken);
         await transaction.CommitAsync(cancellationToken);
     }

@@ -1,0 +1,171 @@
+@page "/investments/monthly-balance-history"
+@rendermode InteractiveServer
+@attribute [Authorize(Policy = KcasPolicies.AdministratorOnly)]
+@using System.ComponentModel.DataAnnotations
+@using KCAS.Admin.Data
+@inject AuthenticationStateProvider Authentication
+@inject IalBalanceHistory History
+
+<PageTitle>IAL balance history</PageTitle>
+<div class="page-header">
+    <h1>IAL balance history</h1>
+    <div class="d-flex flex-wrap gap-2">
+        @if (ClientId.HasValue) { <a class="btn btn-outline-secondary" href="@($"/clients/{ClientId}?tab=investments")">Client investments</a> }
+        <a class="btn btn-outline-secondary" href="/investments/monthly-balance-import">Monthly balance import</a>
+    </div>
+</div>
+@if (error is not null) { <p class="alert alert-danger" role="alert">@error</p> }
+@if (message is not null) { <p class="alert alert-success" role="status">@message</p> }
+<section class="work-area">
+    @if (result?.ClientName is { } client)
+    {
+        <div class="d-flex flex-wrap gap-3 align-items-baseline">
+            <h2>@client</h2><a href="/investments/monthly-balance-history">All clients</a>
+        </div>
+    }
+    <div class="row g-3 align-items-end">
+        <label class="col-md-4">IAL account
+            <input class="form-control" maxlength="256" @bind="account" disabled="@busy" />
+        </label>
+        <div class="col-md-auto"><button class="btn btn-outline-primary" disabled="@busy" @onclick="Filter">Filter</button></div>
+        @if (result is { Months.Length: > 0 } data)
+        {
+            <label class="col-md-6">Valuation snapshot
+                <select class="form-select" value="@snapshotId" @onchange="SelectSnapshot" disabled="@busy">
+                    @foreach (var month in data.Months)
+                    {
+                        <option value="@month.Id">@month.Date.ToString("dd MMM yyyy") · @month.Basis (@month.Count)</option>
+                    }
+                </select>
+            </label>
+        }
+    </div>
+    @if (result is { Holdings.Length: > 0 } selected)
+    {
+        var snapshot = selected.Months.FirstOrDefault(m => m.Id == snapshotId);
+        <p class="text-muted mt-3">@snapshot?.Source</p>
+        <div class="table-responsive"><table class="table table-sm align-middle">
+            <thead><tr><th>Legacy client ID</th><th>Account</th><th>Fund</th><th>Currency</th><th class="text-end">Native balance</th><th class="text-end">ZAR balance</th></tr></thead>
+            <tbody>
+            @foreach (var row in selected.Holdings.OrderBy(h => h.LegacyClientId).ThenBy(h => h.Account).ThenBy(h => h.Fund))
+            {
+                <tr><td>@row.LegacyClientId</td><td>@row.Account</td><td>@row.Fund</td><td>@row.Currency</td>
+                    <td class="text-end">@(row.Native?.ToString("N2") ?? "-")</td><td class="text-end">@(row.Zar?.ToString("N2") ?? "-")</td></tr>
+            }
+            </tbody>
+        </table></div>
+    }
+    else if (!busy) { <p class="mt-3">No saved balances match this selection.</p> }
+</section>
+
+@if (!ClientId.HasValue)
+{
+    <details class="work-area">
+        <summary class="h5">Archive older KanaanClients balance files</summary>
+        <fieldset disabled="@busy">
+            <label class="form-label mt-2" for="legacy-ial-files">Prepared IAL balance CSVs</label>
+            <InputFile id="legacy-ial-files" class="form-control" accept=".csv" multiple OnChange="ChooseBalances" />
+            <label class="form-label mt-2" for="legacy-ial-fx">Original USD/ZAR and GBP/ZAR CSVs (optional)</label>
+            <InputFile id="legacy-ial-fx" class="form-control" accept=".csv" multiple OnChange="ChooseRates" />
+            @if (files.Count > 0)
+            {
+                <p class="mt-2">@files.Count balance files selected · @rates.Count rate files
+                    <button class="btn btn-link" @onclick="ClearFiles">Clear selection</button>
+                </p>
+                <button class="btn btn-outline-primary mt-2" @onclick="Preview">Preview historical files</button>
+            }
+            @if (review is { } ready)
+            {
+                <div class="table-responsive mt-3"><table class="table table-sm">
+                    <thead><tr><th>Valuation date</th><th>File</th><th>Holdings</th><th>Archive status</th></tr></thead>
+                    <tbody>@foreach (var file in ready.Files)
+                    { <tr><td>@file.Date.ToString("dd MMM yyyy")</td><td>@file.Source</td><td>@file.Holdings</td><td>@file.Action</td></tr> }</tbody>
+                </table></div>
+                <label class="form-label" for="ial-archive-reason">Archive reason</label>
+                <input class="form-control" id="ial-archive-reason" maxlength="2000" @bind="reason" @bind:event="oninput" />
+                <button class="btn btn-primary mt-3" disabled="@(!ready.CanApply || string.IsNullOrWhiteSpace(reason))" @onclick="Archive">Archive reviewed balances</button>
+            }
+        </fieldset>
+    </details>
+}
+
+@code {
+    [SupplyParameterFromQuery] public int? ClientId { get; set; }
+    private long? snapshotId;
+    private string account = "", reason = "";
+    private string? error, message;
+    private bool busy;
+    private IalHistoricalResult? result;
+    private IalHistoricalReview? review;
+    private readonly List<IalHistoricalFile> files = [];
+    private readonly List<IalReference> rates = [];
+
+    protected override Task OnParametersSetAsync() => Filter();
+    private Task Filter() => Attempt(async () => { snapshotId = null; await Reload(); });
+    private Task SelectSnapshot(ChangeEventArgs args) => Attempt(async () =>
+    {
+        snapshotId = long.TryParse(args.Value?.ToString(), out var selected) ? selected : null;
+        await Reload();
+    });
+    private async Task Reload()
+    {
+        result = await History.FindAsync(snapshotId, ClientId, account, (await Authentication.GetAuthenticationStateAsync()).User);
+        snapshotId ??= result.Months.FirstOrDefault()?.Id;
+    }
+    private Task ChooseBalances(InputFileChangeEventArgs args) => Attempt(async () =>
+    {
+        review = null;
+        var added = new List<IalHistoricalFile>();
+        foreach (var file in args.GetMultipleFiles(12))
+            added.Add(new(file.Name, await Read(file, IalMonthlyStatement.MaximumBytes)));
+        if (files.Count + added.Count > 12 || files.Concat(added).Sum(file => (long)file.Content.Length) > 16 * 1024 * 1024)
+            throw new ValidationException("Select at most 12 balance files and 16 MB per batch.");
+        files.AddRange(added);
+    });
+    private Task ChooseRates(InputFileChangeEventArgs args) => Attempt(async () =>
+    {
+        review = null;
+        var found = new List<IalReference>();
+        foreach (var file in args.GetMultipleFiles(24))
+        {
+            var rate = IalMonthlyStatement.ReadReference(file.Name, await Read(file, 8192));
+            if (rate.Name is not (IalExchangeRates.Usd or "Sterling Exchange Rate"))
+                throw new ValidationException("Choose original USD/ZAR or GBP/ZAR files.");
+            found.Add(rate);
+        }
+        if (rates.Count + found.Count > 24) throw new ValidationException("Select at most 24 exchange-rate files.");
+        rates.AddRange(found);
+    });
+    private void ClearFiles() { files.Clear(); rates.Clear(); review = null; }
+    private IalHistoricalFile[] Input() => files.Select(file => file with { Rates = rates.ToArray() }).ToArray();
+    private Task Preview() => Attempt(async () =>
+    {
+        review = await History.PreviewAsync(Input(), (await Authentication.GetAuthenticationStateAsync()).User);
+    });
+    private Task Archive() => Attempt(async () =>
+    {
+        var count = await History.ArchiveAsync(Input(), review!.Stamp, reason, (await Authentication.GetAuthenticationStateAsync()).User);
+        ClearFiles();
+        message = $"Archived {count} valuation snapshots. Current balances were not changed.";
+        await Reload();
+    });
+    private async Task Attempt(Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        error = message = null;
+        try { await action(); }
+        catch (Exception ex) when (ex is ValidationException or IOException or InvalidOperationException or Microsoft.VisualBasic.FileIO.MalformedLineException)
+        { error = ex.Message; }
+        catch (UnauthorizedAccessException) { error = "Current administrator access is required."; }
+        finally { busy = false; }
+    }
+    private static async Task<byte[]> Read(IBrowserFile file, int maximum)
+    {
+        if (!file.Name.EndsWith(".csv", StringComparison.OrdinalIgnoreCase)) throw new ValidationException("Select a CSV file.");
+        await using var stream = file.OpenReadStream(maximum);
+        using var bytes = new MemoryStream();
+        await stream.CopyToAsync(bytes);
+        return bytes.ToArray();
+    }
+}
