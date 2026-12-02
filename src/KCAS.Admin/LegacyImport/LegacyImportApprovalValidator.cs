@@ -27,11 +27,13 @@ public static class LegacyImportApprovalValidator
             throw new InvalidOperationException("Approved scan provenance does not match the staged source database and snapshot SHA-256.");
         }
 
+        var groupedKycIds = LegacyKycScheduleReconciliation.GroupedNewSourceIds(approvedScan.Rows);
         var eligibleRows = approvedScan.Rows
             .Where(row =>
                 row.ApplyStatus is LegacyImportApplyStatuses.PendingReview or LegacyImportApplyStatuses.ReadyToApply &&
                 (row.Classification == LegacyImportClassifications.New ||
                  row.Classification == LegacyImportClassifications.Changed && row.ApplyStatus == LegacyImportApplyStatuses.ReadyToApply) &&
+                (row.SourceTable != LegacyKycScheduleReconciliation.Table || !groupedKycIds.Contains(row.SourceId)) &&
                 (includeReviewOnlyRows || !ReviewOnlySourceTables.Contains(row.SourceTable)))
             .ToDictionary(row => (row.SourceTable, row.SourceId), row => row.IncomingFingerprint);
 

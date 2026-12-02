@@ -188,6 +188,124 @@ else
         </section>
     }
 
+    @if (kycSchedules.Count > 0)
+    {
+        <section class="detail-panel" id="kyc-schedules">
+            <h2>Reconcile KYC asset schedules</h2>
+            <p class="text-muted">Schedule replacements are excluded from bulk apply. Unchanged rows outside each replacement and all investment balances stay as they are.</p>
+            @if (kycBatchOutcomes.Count > 0)
+            {
+                <div class="alert @(kycBatchOutcomes.All(outcome => outcome.Applied) ? "alert-success" : "alert-warning")" role="status">
+                    <strong>KYC approval results</strong>
+                    <ul class="mb-0">
+                        @foreach (var outcome in kycBatchOutcomes)
+                        {
+                            var client = kycSchedules.FirstOrDefault(schedule => schedule.LegacyClientId == outcome.LegacyClientId);
+                            <li>@(client is null ? $"Legacy client {outcome.LegacyClientId}" : $"{client.Name} (KID {client.KanaanId})"):
+                                @(outcome.Applied ? "Approved" : "Not applied. Review the current schedule before retrying.")</li>
+                        }
+                    </ul>
+                </div>
+            }
+            @if (KycApprovalError == 1)
+            {
+                <p class="alert alert-danger" role="alert">KCAS could not approve the schedule. Check its status below and review the current scan before retrying.</p>
+            }
+            <form method="post" action="@($"/imports/{selectedRunId}/kyc-schedules/approve")">
+            <AntiforgeryToken />
+            @foreach (var schedule in kycSchedules)
+            {
+                <details class="border-bottom py-3" @key="schedule.LegacyClientId">
+                    <summary>
+                        <strong>@schedule.Name</strong>
+                        @if (!string.IsNullOrWhiteSpace(schedule.KanaanId))
+                        {
+                            <span> · KID @schedule.KanaanId</span>
+                        }
+                        <span> · @schedule.Current.Count previous → @schedule.Incoming.Count incoming · @ScheduleStatus(schedule)</span>
+                    </summary>
+                    <p class="text-muted mt-2 mb-0">
+                        @schedule.Incoming.Count(line => line.MatchedSourceId.HasValue) matched in place ·
+                        @schedule.Current.Count(line => !line.MatchedSourceId.HasValue) moved to import history ·
+                        @schedule.Incoming.Count(line => !line.MatchedSourceId.HasValue) added to the schedule
+                    </p>
+                    @if (schedule.ApprovedAtUtc is DateTime approvedAt)
+                    {
+                        <p class="text-muted mb-0">Approved by @schedule.ApprovedBy on @approvedAt.ToLocalTime().ToString("dd MMM yyyy HH:mm"). @schedule.ReviewReason</p>
+                    }
+                    <div class="row g-3 mt-1">
+                        @foreach (var side in new[] { (Label: "Previously imported", Lines: schedule.Current), (Label: "Incoming", Lines: schedule.Incoming) })
+                        {
+                            <div class="col-12 col-lg-6">
+                                <h3 class="h6">@side.Label</h3>
+                                <div class="table-responsive">
+                                    <table class="table table-sm align-middle">
+                                        <thead><tr><th scope="col">Policy and holding</th><th scope="col" class="text-end">Value (ZAR)</th><th scope="col">Legacy row</th></tr></thead>
+                                        <tbody>
+                                            @foreach (var line in side.Lines)
+                                            {
+                                                <tr>
+                                                    <td>
+                                                        <div>@line.PolicyNumber @line.Administrator</div>
+                                                        <div class="small text-muted">@line.Product @line.Fund @line.Description</div>
+                                                    </td>
+                                                    <td class="text-end text-nowrap">@(line.Value?.ToString("N2") ?? "—")</td>
+                                                    <td>
+                                                        @line.SourceId
+                                                        @if (line.MatchedSourceId is long otherId)
+                                                        {
+                                                            <div class="small text-muted">Matches @otherId</div>
+                                                        }
+                                                    </td>
+                                                </tr>
+                                            }
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        }
+                    </div>
+                    @if (schedule.Blockers.Count > 0)
+                    {
+                        <ul class="alert alert-warning ps-4 mb-2">
+                            @foreach (var blocker in schedule.Blockers)
+                            {
+                                <li>@blocker</li>
+                            }
+                        </ul>
+                    }
+                    else if (!schedule.Applied && canApplyImports)
+                    {
+                        <div class="review-actions">
+                            <input type="hidden" name="@($"stamp_{schedule.LegacyClientId}")" value="@schedule.Stamp" />
+                            <label class="check-row">
+                                <input class="form-check-input" type="checkbox" name="selectedClientIds" value="@schedule.LegacyClientId"
+                                       checked="@selectedKycClients.Contains(schedule.LegacyClientId)"
+                                       @onchange="args => SelectKycSchedule(schedule.LegacyClientId, args.Value is true)" disabled="@isBusy" />
+                                <span>Select for approval</span>
+                            </label>
+                            <label>
+                                Review reason
+                                <input class="form-control" type="text" name="@($"reason_{schedule.LegacyClientId}")"
+                                       required="@selectedKycClients.Contains(schedule.LegacyClientId)" maxlength="1000" disabled="@isBusy" />
+                            </label>
+                        </div>
+                    }
+                </details>
+            }
+            @if (canApplyImports && kycSchedules.Any(schedule => !schedule.Applied && schedule.Blockers.Count == 0))
+            {
+                <div class="form-actions mt-3">
+                    <button type="submit" class="btn btn-primary"
+                            disabled="@(isBusy || selectedKycClients.Count is 0 or > 100)">
+                        Approve selected schedules (@selectedKycClients.Count)
+                    </button>
+                </div>
+            }
+            </form>
+        </section>
+    }
+
     <section class="detail-panel">
         <h2>Reconciliation items</h2>
         <p class="text-muted">Showing at most 200 rows. Changed and missing rows are analysis items only; they have not been merged or deleted.</p>
@@ -264,7 +382,12 @@ else
                                 }
                             </td>
                             <td>
-                                @if (ImportService.IsEligibleForApply(row) && selectedRun is not null && selectedRun.Mode == LegacyImportModes.Scan && canApplyImports)
+                                @if (row.SourceTable == LegacyKycScheduleReconciliation.Table && groupedKycSourceIds.Contains(row.SourceId) &&
+                                     row.ApplyStatus == LegacyImportApplyStatuses.PendingReview)
+                                {
+                                    <a href="#kyc-schedules">Review KYC schedule</a>
+                                }
+                                else if (ImportService.IsEligibleForApply(row) && selectedRun is not null && selectedRun.Mode == LegacyImportModes.Scan && canApplyImports)
                                 {
                                     <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => ApplyRowAsync(row)" disabled="@isBusy">
                                         Apply
@@ -344,6 +467,12 @@ else
     private IReadOnlyDictionary<long, string?> currentKcasPayloads = new Dictionary<long, string?>();
     private readonly Dictionary<long, string> reviewReasons = [];
     private readonly Dictionary<long, string> manualValues = [];
+    private IReadOnlyList<LegacyKycSchedulePreview> kycSchedules = [];
+    private HashSet<long> groupedKycSourceIds = [];
+    private readonly HashSet<int> selectedKycClients = [];
+    private IReadOnlyList<LegacyKycScheduleOutcome> kycBatchOutcomes = [];
+    [SupplyParameterFromQuery(Name = "kycApprovalJob")] private Guid? KycApprovalJobId { get; set; }
+    [SupplyParameterFromQuery(Name = "kycApprovalError")] private int? KycApprovalError { get; set; }
     private LegacyImportRun? selectedRun;
     private long selectedRunId;
     private string classification = LegacyImportClassifications.Changed;
@@ -392,9 +521,20 @@ else
         var authState = await AuthenticationStateProvider.GetAuthenticationStateAsync();
         canReviewImports = (await AuthorizationService.AuthorizeAsync(authState.User, KcasPermissions.LegacyImportsReview)).Succeeded;
         canApplyImports = (await AuthorizationService.AuthorizeAsync(authState.User, KcasPermissions.LegacyImportsApply)).Succeeded;
-        runs = await Db.LegacyImportRuns.AsNoTracking().OrderByDescending(run => run.Id).Take(20).ToListAsync();
+        await LoadRunsAsync(RunId);
         selectedRunId = RunId.HasValue && runs.Any(run => run.Id == RunId.Value) ? RunId.Value : runs.FirstOrDefault()?.Id ?? 0;
+        kycBatchOutcomes = KycApprovalJobId is Guid jobId && canApplyImports &&
+            ImportService.GetKycScheduleJob(jobId, selectedRunId, authState.User) is { IsCompleted: true } job ? job.KycOutcomes : [];
+        selectedKycClients.Clear();
         await LoadRowsAsync();
+    }
+
+    private async Task LoadRunsAsync(long? includeId)
+    {
+        runs = await Db.LegacyImportRuns.AsNoTracking().OrderByDescending(run => run.Id).Take(20).ToListAsync();
+        if (includeId is long id && runs.All(run => run.Id != id) &&
+            await Db.LegacyImportRuns.AsNoTracking().SingleOrDefaultAsync(run => run.Id == id) is { } olderRun)
+            runs.Add(olderRun);
     }
 
     private async Task LoadRowsAsync()
@@ -405,6 +545,8 @@ else
             rows = [];
             sourceTables = [];
             currentKcasPayloads = new Dictionary<long, string?>();
+            kycSchedules = [];
+            groupedKycSourceIds = [];
             eligibleNewCount = 0;
             fundValuationRefreshItemCount = 0;
             recommendedActionCount = 0;
@@ -418,13 +560,23 @@ else
             .OrderBy(value => value)
             .ToListAsync();
 
-        eligibleNewCount = await Db.LegacyImportRowStates.AsNoTracking()
+        var groups = selectedRun.Mode == LegacyImportModes.Scan
+            ? LegacyKycScheduleReconciliation.FindGroups(await LegacyKycScheduleReconciliation.Candidates(Db, selectedRunId)
+                .AsNoTracking().Include(row => row.Differences).ToListAsync())
+            : [];
+        kycSchedules = await LegacyKycScheduleReconciliation.PreviewAsync(Db, selectedRun, groups, CancellationToken.None);
+        var groupedNewIds = groups.SelectMany(group => group.After).Select(item => item.Row.SourceId).ToArray();
+        groupedKycSourceIds = groupedNewIds.Concat(groups.SelectMany(group => group.Before).Select(item => item.Row.SourceId)).ToHashSet();
+
+        var eligible = Db.LegacyImportRowStates.AsNoTracking()
             .Where(row => row.LegacyImportRunId == selectedRunId)
             .Where(row =>
                 row.Classification == LegacyImportClassifications.New && row.ApplyStatus == LegacyImportApplyStatuses.PendingReview ||
                 row.Classification == LegacyImportClassifications.Changed && row.ApplyStatus == LegacyImportApplyStatuses.ReadyToApply)
-            .Where(row => row.SourceTable != "tbl_fund")
-            .CountAsync();
+            .Where(row => row.SourceTable != "tbl_fund");
+        if (groupedNewIds.Length > 0)
+            eligible = eligible.Where(row => row.SourceTable != LegacyKycScheduleReconciliation.Table || !groupedNewIds.Contains(row.SourceId));
+        eligibleNewCount = await eligible.CountAsync();
 
         fundValuationRefreshItemCount = await Db.LegacyImportRowStates.AsNoTracking()
             .Where(row => row.LegacyImportRunId == selectedRunId)
@@ -503,6 +655,15 @@ else
         }
 
         await StartJobAsync(async () => await ImportService.StartApplyAllNewRowsJobAsync(selectedRun.Id, selectedTableScope));
+    }
+
+    private static string ScheduleStatus(LegacyKycSchedulePreview schedule) =>
+        schedule.Applied ? "Approved" : schedule.Blockers.Count > 0 ? "Review needed" : "Ready for approval";
+
+    private void SelectKycSchedule(int legacyClientId, bool selected)
+    {
+        if (selected) selectedKycClients.Add(legacyClientId);
+        else selectedKycClients.Remove(legacyClientId);
     }
 
     private async Task ApplyAllRecommendedAsync()
@@ -745,6 +906,8 @@ else
                         statusMessage = snapshot.Message;
                         if (snapshot.ResultRunId.HasValue)
                         {
+                            selectedKycClients.Clear();
+                            kycBatchOutcomes = [];
                             selectedRunId = snapshot.ResultRunId.Value;
                         }
                         runs = await Db.LegacyImportRuns.AsNoTracking().OrderByDescending(run => run.Id).Take(20).ToListAsync();
@@ -767,6 +930,8 @@ else
     {
         if (long.TryParse(args.Value?.ToString(), out var value))
         {
+            selectedKycClients.Clear();
+            kycBatchOutcomes = [];
             selectedRunId = value;
             sourceTable = string.Empty;
             await LoadRowsAsync();

@@ -1,9 +1,12 @@
 using System.Diagnostics;
 using System.Collections.Concurrent;
+using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Text.Json;
 using KCAS.Admin.Data;
+using KCAS.Admin.Security;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Components.Forms;
 using Microsoft.EntityFrameworkCore;
 using MySql.Data.MySqlClient;
@@ -44,6 +47,42 @@ public sealed class LegacyImportWebService(
 
     public LegacyImportJobSnapshot? GetJob(Guid jobId)
         => Jobs.TryGetValue(jobId, out var job) ? job.Snapshot() : null;
+
+    internal LegacyImportJobSnapshot? GetKycScheduleJob(Guid id, long scanRunId, ClaimsPrincipal principal)
+        => Jobs.TryGetValue(id, out var job) && job.KycApproval is { } request &&
+           request.RunId == scanRunId && string.Equals(request.Actor, principal.Identity?.Name, StringComparison.Ordinal)
+            ? job.Snapshot() : null;
+
+    internal async Task<LegacyImportJobSnapshot> StartKycScheduleApprovalAsync(long scanRunId, IReadOnlyList<LegacyKycScheduleSelection> selections,
+        ClaimsPrincipal principal, CancellationToken cancellationToken = default)
+    {
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var authorization = scope.ServiceProvider.GetRequiredService<IAuthorizationService>();
+        if (!(await authorization.AuthorizeAsync(principal, KcasPermissions.LegacyImportsApply)).Succeeded)
+            throw new UnauthorizedAccessException("Applying KYC asset schedules requires legacy import apply permission.");
+        var actor = principal.Identity?.Name;
+        if (string.IsNullOrWhiteSpace(actor) || actor.Length > 191)
+            throw new InvalidOperationException("Approving a KYC asset schedule requires a named account and a review reason.");
+
+        return await StartApplyJobAsync("Approve selected KYC asset schedules", async job =>
+        {
+            job.Update("Backing up the KCAS database...", 20);
+            var position = 0;
+            var outcomes = await LegacyKycScheduleReconciliation.ApplyBatchAsync(selections,
+                () => BackupTargetDatabaseAsync(CancellationToken.None), async selection =>
+                {
+                    job.Update($"Saving schedule {position + 1} of {selections.Count}...", 50 + 49 * position / selections.Count);
+                    position++;
+                    await using var workScope = scopeFactory.CreateAsyncScope();
+                    var db = workScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                    await LegacyKycScheduleReconciliation.ApplyAsync(db, scanRunId, selection.LegacyClientId,
+                        selection.Stamp, actor, selection.Reason, CancellationToken.None);
+                },
+                (selection, error) => logger.LogWarning(error,
+                    "KYC approval did not apply for scan {RunId}, legacy client {LegacyClientId}.", scanRunId, selection.LegacyClientId));
+            job.Complete(scanRunId, "KYC schedule batch finished.", outcomes);
+        }, cancellationToken, new(scanRunId, actor));
+    }
 
     public async Task<LegacyImportJobSnapshot> StartApplyAllNewRowsJobAsync(long scanRunId, string tableScope = LegacyImportTableScopes.AllMapped, CancellationToken cancellationToken = default)
     {
@@ -100,7 +139,8 @@ public sealed class LegacyImportWebService(
     private async Task<LegacyImportJobSnapshot> StartApplyJobAsync(
         string title,
         Func<LegacyImportJobState, Task> work,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        LegacyKycScheduleJobContext? kycApproval = null)
     {
         if (!await ImportGate.WaitAsync(0, cancellationToken))
         {
@@ -108,6 +148,7 @@ public sealed class LegacyImportWebService(
         }
 
         var job = LegacyImportJobState.Start(title);
+        job.KycApproval = kycApproval;
         Jobs[job.Id] = job;
         _ = Task.Run(async () =>
         {
@@ -1512,6 +1553,8 @@ public sealed class LegacyImportWebService(
 
 public sealed record LegacyImportWebResult(long RunId, string Message);
 
+internal sealed record LegacyKycScheduleJobContext(long RunId, string Actor);
+
 public sealed class LegacyImportJobState
 {
     private readonly object sync = new();
@@ -1528,6 +1571,7 @@ public sealed class LegacyImportJobState
     }
 
     public Guid Id { get; }
+    internal LegacyKycScheduleJobContext? KycApproval { get; set; }
     public string Title { get; }
     public string Status { get; private set; }
     public string Message { get; private set; }
@@ -1535,6 +1579,7 @@ public sealed class LegacyImportJobState
     public long? ResultRunId { get; private set; }
     public DateTime StartedAtUtc { get; }
     public DateTime UpdatedAtUtc { get; private set; }
+    private IReadOnlyList<LegacyKycScheduleOutcome> KycOutcomes { get; set; } = [];
 
     public static LegacyImportJobState Start(string title) => new(title);
 
@@ -1549,6 +1594,9 @@ public sealed class LegacyImportJobState
     }
 
     public void Complete(long runId, string message)
+        => Complete(runId, message, []);
+
+    internal void Complete(long runId, string message, IReadOnlyList<LegacyKycScheduleOutcome> outcomes)
     {
         lock (sync)
         {
@@ -1557,6 +1605,7 @@ public sealed class LegacyImportJobState
             Percent = 100;
             ResultRunId = runId;
             UpdatedAtUtc = DateTime.UtcNow;
+            KycOutcomes = outcomes;
         }
     }
 
@@ -1575,7 +1624,10 @@ public sealed class LegacyImportJobState
     {
         lock (sync)
         {
-            return new LegacyImportJobSnapshot(Id, Title, Status, Message, Percent, ResultRunId, StartedAtUtc, UpdatedAtUtc);
+            return new LegacyImportJobSnapshot(Id, Title, Status, Message, Percent, ResultRunId, StartedAtUtc, UpdatedAtUtc)
+            {
+                KycOutcomes = KycOutcomes
+            };
         }
     }
 }
@@ -1590,6 +1642,7 @@ public sealed record LegacyImportJobSnapshot(
     DateTime StartedAtUtc,
     DateTime UpdatedAtUtc)
 {
+    internal IReadOnlyList<LegacyKycScheduleOutcome> KycOutcomes { get; init; } = [];
     public bool IsRunning => Status == "Running";
     public bool IsCompleted => Status == "Completed";
     public bool IsFailed => Status == "Failed";

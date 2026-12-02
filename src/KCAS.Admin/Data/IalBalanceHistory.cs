@@ -120,7 +120,11 @@ public sealed class IalBalanceHistory(IDbContextFactory<ApplicationDbContext> fa
             var native = row.Native;
             return new IalHistoricalHolding(row.Map.LegacyClientId, row.Map.Account, row.Map.Fund, currency, native,
                 rate is decimal fx ? IalMonthlyStatement.Money(native * fx) : null);
-        }).ToArray(), receipt.Reason);
+        }).Concat((receipt.Policies ?? []).Where(policy => policy.StatementZero is not null).Select(policy =>
+        {
+            var zero = policy.StatementZero!;
+            return new IalHistoricalHolding(zero.LegacyClientId, policy.Account, zero.Fund, zero.Currency, 0, 0);
+        })).ToArray(), receipt.Reason);
     }
 
     private static IalHistoricalSnapshot[] Parse(IReadOnlyList<IalHistoricalFile> files)

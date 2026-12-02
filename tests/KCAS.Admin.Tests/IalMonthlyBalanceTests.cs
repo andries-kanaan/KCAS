@@ -37,6 +37,20 @@ public class IalMonthlyBalanceTests
     }
 
     [Fact]
+    public void MissingPolicyWithDuplicateOwnerOrRecentPositiveValuationIsNotTreatedAsSurrendered()
+    {
+        var statement = IalMonthlyStatement.Read(Csv(Row("02", "100", share: "100")));
+        var evidence = new IalSurrenderEvidence(4, 5, new(2026, 9, 9));
+        var owner = new IalPolicyOwner("01", 1, "Synthetic", "", "", true, 9, evidence);
+        var previous = Map("01", "Moriah Global") with { PreviousDate = new(2026, 8, 31), PreviousUsd = 100 };
+        Assert.Empty(IalPolicyReconciliation.Match(statement, [previous], [owner, owner with { Closed = false }], []).RetiredHoldings);
+        Assert.Empty(IalPolicyReconciliation.Match(statement, [previous with { PreviousDate = new(2026, 9, 10) }], [owner], []).RetiredHoldings);
+        var outOfScope = IalMonthlyStatement.Read(Csv(Row("01", "100", share: "100", product: "Other"),
+            Row("02", "100", share: "100")));
+        Assert.Empty(IalPolicyReconciliation.Match(outOfScope, [previous], [owner], []).RetiredHoldings);
+    }
+
+    [Fact]
     public void NewPolicyCanUseSameDateArchivedOwnerButConflictingOwnerBlocksIt()
     {
         var statement = IalMonthlyStatement.Read(Csv(Row("01", "100", fund: "BCP cash account (USD)", share: "100")));
@@ -225,6 +239,87 @@ public class IalMonthlyBalanceTests
 [Collection(KcasTestCollection.Name)]
 public class IalMonthlyBalanceWorkflowTests(KcasWebApplicationFactory factory)
 {
+    [Fact]
+    public async Task StatementKeepsDatedZeroAndSurrenderSeparateAndPreservesPreviousMonth()
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var actor = await ClientOnboardingServiceTests.ActorAsync(scope, KcasRoles.Administrator);
+        var tag = Guid.NewGuid().ToString("N")[..10];
+        var client = new Client { DisplayName = "Synthetic IAL " + tag, LegacyClientId = Random.Shared.Next(3_000_000, 5_000_000) };
+        db.Add(client);
+        await db.SaveChangesAsync();
+        var date = new DateOnly(2026, 10, 31);
+        var before = date.AddMonths(-1);
+        var approvedEnd = new DateOnly(2026, 10, 10);
+        var suffixes = new[] { "Closed", "Absent", "Current", "RequestOnly" };
+        var accounts = suffixes.Select(suffix => new ClientInvestmentAccount
+        {
+            ClientId = client.Id, AccountNumber = tag + suffix, Administrator = "International Assurance Limited PCC", IsFinal = true,
+            SurrenderDate = suffix is "Closed" or "RequestOnly" ? approvedEnd : null
+        }).ToArray();
+        db.AddRange(accounts);
+        db.AddRange(accounts.Select((a, i) => new ClientFundValuation
+        {
+            ClientId = client.Id, LegacyClientId = client.LegacyClientId, LegacyFundId = client.LegacyClientId!.Value * 10 + i,
+            Administrator = IalMonthlyStatement.Administrator, CompanyDescription = IalMonthlyStatement.Provider,
+            InvestmentUniqueNumber = a.AccountNumber, CompanyClientNumber = a.AccountNumber, FundName = "Moriah Global",
+            AmountForeign = 100, AmountZar = 1800, ValuationDate = before
+        }));
+        await db.SaveChangesAsync();
+        db.AddRange(accounts.Where(a => a.SurrenderDate is not null).Select(a => new ClientInvestmentTransaction
+        {
+            ClientInvestmentAccountId = a.Id, TransactionDate = approvedEnd,
+            Description = a.AccountNumber == tag + "Closed" ? "Full Repurchase" : "Full Repurchase requested",
+            WithdrawalAmountForeign = 101, BalanceForeign = 0, BalanceZar = 0, InvestmentFrequency = "Once Off", IsFinal = true
+        }));
+        await db.SaveChangesAsync();
+        var import = scope.ServiceProvider.GetRequiredService<IalMonthlyBalanceService>();
+        var history = scope.ServiceProvider.GetRequiredService<IalBalanceHistory>();
+        var request = new IalImportRequest("synthetic-absence.csv", IalMonthlyBalanceTests.Csv(
+            IalMonthlyBalanceTests.Row(tag + "Current", "120", date: "2026/10/31", share: "100")), [],
+            new(17.50m, date, "Synthetic FX", "Test"), new(23m, date, "Synthetic FX", "Test"));
+        long? batch = null;
+        try
+        {
+            var initial = await import.PreviewAsync(request, actor);
+            Assert.Equal(2, initial.Match.PolicyChanges.Count(policy => policy.Account.StartsWith(tag) && policy.AdministratorFollowUp));
+            Assert.Equal(approvedEnd, Assert.Single(initial.Match.PolicyChanges, policy => policy.Account == tag + "Closed").Surrender?.Date);
+            request = request with { AbsenceDecisions = [new(tag + "Absent", "Reflect the statement; confirm payout with IAL.")] };
+            var preview = await import.PreviewAsync(request, actor);
+            var absent = Assert.Single(preview.Match.PolicyChanges, policy => policy.Account == tag + "Absent");
+            Assert.NotNull(absent.StatementZero);
+            Assert.True(absent.AdministratorFollowUp);
+            Assert.Null(absent.Surrender);
+            Assert.Equal("Review", Assert.Single(preview.Match.PolicyChanges, policy => policy.Account == tag + "RequestOnly").Status);
+            Assert.Contains(preview.LegacyBlockers, blocker => blocker.Contains("recorded absence"));
+            await Assert.ThrowsAsync<ValidationException>(() => import.ApplyAsync(request, initial.Stamp, true, "Synthetic review", actor));
+            batch = await import.ApplyAsync(request, preview.Stamp, true, "Synthetic review", actor);
+            var all = await db.ClientFundValuations.AsNoTracking().Where(v => v.ClientId == client.Id).ToListAsync();
+            var currentZero = Assert.Single(all, v => v.InvestmentUniqueNumber == tag + "Absent");
+            Assert.Equal(0, currentZero.AmountZar);
+            Assert.Equal(date, currentZero.ValuationDate);
+            Assert.Contains("Not listed on IAL statement", currentZero.FundName);
+            Assert.DoesNotContain(all, v => v.InvestmentUniqueNumber == tag + "Closed");
+            Assert.Equal(before, Assert.Single(all, v => v.InvestmentUniqueNumber == tag + "RequestOnly").ValuationDate);
+            Assert.Null(await db.ClientInvestmentAccounts.AsNoTracking().Where(a => a.Id == accounts[1].Id).Select(a => a.SurrenderDate).SingleAsync());
+            var prior = await history.FindAsync(null, client.Id, tag + "Absent", actor);
+            Assert.Equal(new[] { date, before }, prior.Months.Select(month => month.Date));
+            Assert.Equal(0, Assert.Single(prior.Holdings).Zar);
+            var opening = await history.FindAsync(prior.Months[^1].Id, client.Id, tag + "Absent", actor);
+            Assert.Equal(1800m, Assert.Single(opening.Holdings).Zar);
+            Assert.Null(await import.LegacyBundleAsync(batch.Value, actor));
+            var receipt = await import.PreviewAsync(request, actor);
+            Assert.Contains(receipt.SavedPolicies!, policy => policy.Account == tag + "Absent" && policy.AbsenceDecision is not null);
+        }
+        finally
+        {
+            if (batch is long id) await db.ModelEvents.Where(e => e.Id == id).ExecuteDeleteAsync();
+            await db.ModelEvents.Where(e => e.Action == IalBalanceHistory.BaselineAction && e.Actor == actor.Identity!.Name).ExecuteDeleteAsync();
+            await db.Clients.Where(c => c.Id == client.Id).ExecuteDeleteAsync();
+        }
+    }
+
     [Fact]
     public async Task ApplyUpdatesOnceExportsReviewedRowsAndProtectsThemFromLegacyRefresh()
     {
