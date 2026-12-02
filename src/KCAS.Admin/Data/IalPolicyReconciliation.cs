@@ -1,17 +1,36 @@
 namespace KCAS.Admin.Data;
 
-public sealed record IalPolicyOwner(string Account, int LegacyClientId, string Name, string Product, string ProductType, bool Closed);
-public sealed record IalPolicyChange(string Account, string Status, string Detail, int Updated = 0, int Added = 0, int Retired = 0);
+public sealed record IalPolicyOwner(string Account, int LegacyClientId, string Name, string Product, string ProductType, bool Closed,
+    int? ClientId = null, IalSurrenderEvidence? Surrender = null);
+public sealed record IalSurrenderEvidence(int InvestmentAccountId, int TransactionId, DateOnly Date);
+public sealed record IalAbsentPolicyDecision(string Account, string Reason);
+public sealed record IalStatementZero(int LegacyClientId, string Currency)
+{
+    private const string Label = "Not listed on IAL statement";
+    public string Fund => Currency == "GBP" ? Label + " (GBP)" : Label;
+    internal static bool IsLabel(string fund) => fund == Label || fund == Label + " (GBP)";
+}
+public sealed record IalPolicyChange(string Account, string Status, string Detail, int Updated = 0, int Added = 0, int Retired = 0,
+    int? ClientId = null, string? ClientName = null, bool AdministratorFollowUp = false, IalSurrenderEvidence? Surrender = null,
+    bool CanRecordAbsent = false, IalAbsentPolicyDecision? AbsenceDecision = null, IalStatementZero? StatementZero = null);
 
 internal static class IalPolicyReconciliation
 {
+    internal const string ConfirmedSurrender = "Confirmed surrender";
+    internal const string RecordedAbsent = "Absent from statement";
+
+    internal static bool IsFullRepurchase(string? description) => description?.Trim().TrimEnd('.').ToUpperInvariant() is
+        "FULL REPURCHASE" or "FULL SURRENDER" or "FULL REDEMPTION" or "FULL WITHDRAWAL";
+
     internal static IalBalanceMatch Match(IalStatement statement, IReadOnlyList<IalBalanceMap> current,
         IReadOnlyList<IalPolicyOwner> owners, IReadOnlyList<IalHistoricalHolding> archive,
-        IReadOnlyDictionary<int, string>? clientNames = null)
+        IReadOnlyDictionary<int, string>? clientNames = null,
+        IReadOnlyDictionary<string, IalAbsentPolicyDecision>? absenceDecisions = null)
     {
         var positions = statement.Positions.Where(p => p.Product.Equals(IalMonthlyStatement.ClientProduct, StringComparison.OrdinalIgnoreCase))
             .ToLookup(p => p.Account, StringComparer.OrdinalIgnoreCase);
         var existing = current.ToLookup(p => p.Account, StringComparer.OrdinalIgnoreCase);
+        var reportedAccounts = statement.Positions.Select(p => p.Account).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var accountOwners = owners.ToLookup(p => p.Account, StringComparer.OrdinalIgnoreCase);
         var archived = archive.ToLookup(p => p.Account, StringComparer.OrdinalIgnoreCase);
         var accounts = positions.Select(g => g.Key).Concat(existing.Select(g => g.Key))
@@ -38,7 +57,37 @@ internal static class IalPolicyReconciliation
 
             if (rows.Length == 0)
             {
-                Hold("The whole policy is absent from the statement. Keep its previous balances and dates.");
+                var absent = !reportedAccounts.Contains(account);
+                var ownership = accountOwners[account].ToArray();
+                var owner = ownership.Length == 1 && ownership[0].LegacyClientId > 0 &&
+                    before.All(holding => holding.LegacyClientId == ownership[0].LegacyClientId) ? ownership[0] : null;
+                var canRecordAbsent = absent && before.Length > 0 && owner is not null;
+                if (absent && before.Length > 0 && owner is { Closed: true, Surrender: { } proof } &&
+                    proof.Date <= statement.Date && before.All(holding => holding.PreviousDate <= proof.Date ||
+                        holding.PreviousUsd == 0 && IalStatementZero.IsLabel(holding.Fund)))
+                {
+                    retired.AddRange(before);
+                    reviewed.Add(new(account, ConfirmedSurrender,
+                        $"Full surrender recorded on {proof.Date:dd MMM yyyy}; transaction #{proof.TransactionId} left a zero balance. Remove the current balances and keep the previous history.",
+                        Retired: before.Length, ClientId: owner.ClientId, ClientName: owner.Name, Surrender: proof));
+                }
+                else if (canRecordAbsent && absenceDecisions?.GetValueOrDefault(account) is { } decision)
+                {
+                    retired.AddRange(before);
+                    var currency = before.All(holding => IalMonthlyStatement.IsSterling(holding.Fund)) ? "GBP" : "USD";
+                    reviewed.Add(new(account, RecordedAbsent, "Record zero at this statement date because no holding was reported. This does not record a surrender or payout.",
+                        Retired: before.Length, ClientId: owner!.ClientId, ClientName: owner.Name, AdministratorFollowUp: true,
+                        CanRecordAbsent: true, AbsenceDecision: decision, StatementZero: new(owner.LegacyClientId, currency)));
+                }
+                else if (absent)
+                {
+                    held.Add(new(account, "Review", "The policy is absent and KCAS could not verify its full surrender. Previous balances and dates will not change.",
+                        ClientId: owner?.ClientId, ClientName: owner?.Name ?? before.FirstOrDefault()?.Name, AdministratorFollowUp: true,
+                        CanRecordAbsent: canRecordAbsent));
+                    retained.AddRange(before);
+                }
+                else
+                    Hold("The account is reported outside the linked policy scope. Keep its previous balances and dates.");
                 continue;
             }
             if (clientIds.Length != 1 || clientIds[0] <= 0 || liveOwners.Length == 0 && accountOwners[account].Any(x => x.Closed))

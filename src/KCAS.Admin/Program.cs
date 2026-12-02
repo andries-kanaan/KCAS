@@ -362,6 +362,77 @@ app.MapPost("/compliance/goaml/open", async Task<IResult> (HttpContext context,
     return Results.Redirect(portal);
 }).RequireAuthorization(KcasPermissions.ComplianceManage);
 
+app.MapPost("/imports/{runId:long}/kyc-schedules/approve", async Task<IResult> (
+    long runId, HttpContext context, IAntiforgery antiforgery, LegacyImportWebService imports) =>
+{
+    try { await antiforgery.ValidateRequestAsync(context); }
+    catch (AntiforgeryValidationException) { return Results.BadRequest("Reload the import scan before approving a KYC schedule."); }
+
+    var form = await context.Request.ReadFormAsync();
+    var selected = form["selectedClientIds"];
+    if (runId <= 0 || selected.Count is 0 or > 100)
+        return Results.BadRequest("Select between 1 and 100 KYC schedules to approve.");
+    var selections = new List<LegacyKycScheduleSelection>(selected.Count);
+    var seen = new HashSet<int>();
+    foreach (var value in selected)
+    {
+        if (!int.TryParse(value, out var legacyClientId) || legacyClientId <= 0 || !seen.Add(legacyClientId))
+            return Results.BadRequest("The schedule selection is invalid. Return to the scan and try again.");
+        var stamp = form[$"stamp_{legacyClientId}"];
+        var reason = form[$"reason_{legacyClientId}"].ToString().Trim();
+        if (stamp.Count != 1 || stamp[0] is not { Length: 64 } hash || !hash.All(Uri.IsHexDigit) || reason.Length is 0 or > 1000)
+            return Results.BadRequest("Enter a review reason for each selected KYC schedule before approving.");
+        selections.Add(new(legacyClientId, hash, reason));
+    }
+
+    try
+    {
+        var job = await imports.StartKycScheduleApprovalAsync(runId, selections, context.User, context.RequestAborted);
+        return Results.Redirect($"/imports/{runId}/kyc-schedules/jobs/{job.Id:D}");
+    }
+    catch (UnauthorizedAccessException)
+    {
+        return Results.Forbid();
+    }
+    catch (Exception ex)
+    {
+        app.Logger.LogError(ex, "KYC schedule batch approval could not start for import run {RunId}.", runId);
+        return Results.Redirect($"/imports/{runId}?kycApprovalError=1#kyc-schedules");
+    }
+}).RequireAuthorization(KcasPolicies.AdministratorOnly, KcasPermissions.LegacyImportsApply);
+
+app.MapGet("/imports/{runId:long}/kyc-schedules/jobs/{jobId:guid}", IResult (
+    long runId, Guid jobId, HttpContext context, LegacyImportWebService imports) =>
+{
+    context.Response.Headers.CacheControl = "no-store";
+    var scan = $"/imports/{runId}";
+    if (imports.GetKycScheduleJob(jobId, runId, context.User) is not { } approval || approval.IsFailed)
+        return Results.Redirect($"{scan}?kycApprovalError=1#kyc-schedules");
+    if (approval.IsCompleted)
+        return Results.Redirect($"{scan}?kycApprovalJob={jobId:D}#kyc-schedules");
+
+    var statusUrl = $"{scan}/kyc-schedules/jobs/{jobId:D}";
+    var message = System.Net.WebUtility.HtmlEncode(approval.Message);
+    return Results.Content($"""
+        <!doctype html>
+        <html lang="en">
+          <head>
+            <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+            <meta http-equiv="refresh" content="3;url={statusUrl}">
+            <title>KCAS | Approving KYC schedules</title>
+          </head>
+          <body class="p-4" style="font: 1rem system-ui, sans-serif">
+            <main>
+              <h1>Approving KYC schedules</h1>
+              <p role="status">{message}</p>
+              <p><progress max="100" value="{approval.Percent}" aria-label="Approval progress"></progress></p>
+              <p><a href="{statusUrl}">Check status</a></p>
+            </main>
+          </body>
+        </html>
+        """, "text/html");
+}).RequireAuthorization(KcasPolicies.AdministratorOnly, KcasPermissions.LegacyImportsApply);
+
 app.MapGet("/compliance/goaml/checks/{id:int}/evidence", async Task<IResult> (
     int id,
     GoAmlDailyCheckService goAml,

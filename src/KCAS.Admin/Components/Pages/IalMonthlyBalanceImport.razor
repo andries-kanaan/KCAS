@@ -18,6 +18,7 @@
 @if (batch is long batchId)
 {
     <div class="alert alert-success" role="status">IAL batch #@batchId recorded in KCAS.</div>
+    @FollowUps(savedFollowUps)
     @if (legacyReady)
     {
         <a class="btn btn-outline-primary mb-3" href="@($"/investments/monthly-balance-import/{batchId}/kanaanclients.zip")">
@@ -99,10 +100,13 @@
     <section class="work-area">
         <h2>Review @p.Date.ToString("dd MMM yyyy")</h2>
         <p>@p.Match.PolicyChanges.Count(r => r.Status == "Reconciled") policies reconciled ·
+            @p.Match.PolicyChanges.Count(r => r.Surrender is not null) confirmed surrenders ·
+            @p.Match.PolicyChanges.Count(r => r.StatementZero is not null) recorded absent at zero ·
             @p.Match.PolicyChanges.Count(r => r.Status == "Review") policies to review · @p.Match.Excluded source rows out of scope or below thresholds</p>
         @if (p.SavedBatchId is long imported)
         {
             <p role="status">This statement was already applied as batch #@imported.</p>
+            @FollowUps(p.SavedPolicies ?? [])
             <a class="btn btn-outline-secondary" href="@($"/investments/monthly-balance-import/{imported}/kanaanclients.zip")">Download bundle if available</a>
         }
         else
@@ -144,6 +148,48 @@
                     <ul class="mt-2">@foreach (var r in p.LargeChanges) { <li>@r.Map.Account · @r.Map.Fund: @r.Currency @r.Map.PreviousUsd?.ToString("N2") to @r.Native.ToString("N2")</li> }</ul>
                 </details>
             }
+            @if (p.Match.PolicyChanges.Any(policy => policy.Surrender is not null))
+            {
+                <h3 class="h6">Confirmed surrenders</h3>
+                <ul>
+                    @foreach (var policy in p.Match.PolicyChanges.Where(policy => policy.Surrender is not null))
+                    {
+                        <li>@policy.Account @policy.ClientName: @policy.Detail</li>
+                    }
+                </ul>
+            }
+            @if (p.Match.PolicyChanges.Any(policy => policy.AdministratorFollowUp))
+            {
+                <h3 class="h6">Absent policies</h3>
+                <fieldset disabled="@busy">
+                    @foreach (var policy in p.Match.PolicyChanges.Where(policy => policy.AdministratorFollowUp))
+                    {
+                        <div class="border-bottom py-2" @key="policy.Account">
+                            <strong>@policy.Account @policy.ClientName</strong>
+                            <p class="mb-1">@policy.Detail</p>
+                            @if (policy.CanRecordAbsent)
+                            {
+                                var choice = AbsenceChoiceFor(policy);
+                                <label class="d-block">
+                                    <input type="checkbox" @bind="choice.Selected" @bind:after="MarkAbsenceChanged" />
+                                    Record zero at @p.Date.ToString("dd MMM yyyy") as not listed; keep the account open
+                                </label>
+                                @if (choice.Selected)
+                                {
+                                    <label class="d-block mt-1">Reason for recording zero
+                                        <input class="form-control" type="text" maxlength="1000" @bind="choice.Reason" @bind:after="MarkAbsenceChanged" />
+                                    </label>
+                                }
+                            }
+                        </div>
+                    }
+                    @if (absenceChanged)
+                    {
+                        <button type="button" class="btn btn-outline-primary mt-2" @onclick="PreviewAsync">Update preview</button>
+                    }
+                </fieldset>
+                @FollowUps(p.Match.PolicyChanges)
+            }
             @if (p.Match.HasHeldPolicies)
             {
                 <details class="mb-3" open>
@@ -171,7 +217,7 @@
                 @foreach (var issue in p.LegacyBlockers) { <p class="text-muted">@issue</p> }
                 <label class="form-label" for="ial-reason">Review reason</label>
                 <textarea id="ial-reason" class="form-control" maxlength="2000" @bind="reason"></textarea>
-                <button class="btn btn-primary mt-3" disabled="@(p.Blockers.Length > 0 || p.Match.HasHeldPolicies && !keepMissing ||
+                <button class="btn btn-primary mt-3" disabled="@(absenceChanged || p.Blockers.Length > 0 || p.Match.HasHeldPolicies && !keepMissing ||
                     p.UsesEarlierFx && !confirmEarlierRate || string.IsNullOrWhiteSpace(reason))"
                     @onclick="ApplyAsync">Apply reviewed balances</button>
             </fieldset>
@@ -184,14 +230,57 @@
     private string fileName = "", reason = "";
     private string? error;
     private long? batch;
-    private bool busy, keepMissing, legacyReady;
+    private bool busy, keepMissing, legacyReady, absenceChanged;
     private bool confirmEarlierRate;
     private FxOverrideForm usdOverride = new("USD"), gbpOverride = new("GBP");
     private IalImportPreview? preview;
     private IalStatementFx? statementFx;
     private IalReference[] references = [];
+    private readonly Dictionary<string, AbsenceChoice> absenceChoices = new(StringComparer.OrdinalIgnoreCase);
+    private IalPolicyChange[] savedFollowUps = [];
 
-    private IalImportRequest Request() => new(fileName, statement!, references, usdOverride.Input(), gbpOverride.Input());
+    private IalImportRequest Request() => new(fileName, statement!, references, usdOverride.Input(), gbpOverride.Input(),
+        absenceChoices.Where(pair => pair.Value.Selected).Select(pair => new IalAbsentPolicyDecision(pair.Key, pair.Value.Reason)).ToArray());
+
+    private AbsenceChoice AbsenceChoiceFor(IalPolicyChange policy)
+    {
+        if (!absenceChoices.TryGetValue(policy.Account, out var choice))
+        {
+            choice = new();
+            absenceChoices.Add(policy.Account, choice);
+        }
+        return choice;
+    }
+
+    private void MarkAbsenceChanged() => absenceChanged = true;
+
+    private sealed class AbsenceChoice
+    {
+        public bool Selected { get; set; }
+        public string Reason { get; set; } = "";
+    }
+
+    private RenderFragment FollowUps(IEnumerable<IalPolicyChange> policies) => @<div>
+        @if (policies.Any(policy => policy.AdministratorFollowUp))
+        {
+            <div class="alert alert-warning mt-3">
+                <strong>Remind the administrator</strong>
+                <ul class="mb-0">
+                    @foreach (var policy in policies.Where(policy => policy.AdministratorFollowUp))
+                    {
+                        <li>
+                            @if (policy.ClientId is int id)
+                            {
+                                <a href="@($"/clients/{id}?tab=investments")">@policy.Account @policy.ClientName</a><text>: </text>
+                            }
+                            else { <strong>@policy.Account</strong><text>: </text> }
+                            Ask for the payout confirmation or closing statement. Once confirmed, record the surrender date and full withdrawal against this account.
+                        </li>
+                    }
+                </ul>
+            </div>
+        }
+    </div>;
 
     private void ClearPreview()
     {
@@ -203,6 +292,9 @@
     {
         statement = null;
         statementFx = null;
+        absenceChoices.Clear();
+        absenceChanged = false;
+        savedFollowUps = [];
         ClearPreview();
         batch = null;
         usdOverride = new("USD");
@@ -233,6 +325,11 @@
     private Task PreviewAsync() => Attempt(async () =>
     {
         preview = await Imports.PreviewAsync(Request(), (await Authentication.GetAuthenticationStateAsync()).User);
+        var removed = absenceChoices.Keys.Where(account =>
+            !preview.Match.PolicyChanges.Any(policy => policy.CanRecordAbsent && policy.Account.Equals(account, StringComparison.OrdinalIgnoreCase))).ToArray();
+        absenceChanged = removed.Any(account => absenceChoices[account].Selected);
+        foreach (var account in removed)
+            absenceChoices.Remove(account);
         if (statementFx is { } suggested)
             statementFx = suggested with
             {
@@ -248,6 +345,7 @@
         var id = await Imports.ApplyAsync(Request(), preview!.Stamp, keepMissing, reason,
             (await Authentication.GetAuthenticationStateAsync()).User, confirmEarlierRate);
         legacyReady = preview.LegacyBlockers.Length == 0;
+        savedFollowUps = preview.Match.PolicyChanges;
         batch = id;
         preview = null;
     });

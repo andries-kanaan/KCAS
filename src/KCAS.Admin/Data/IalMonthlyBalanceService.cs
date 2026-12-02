@@ -8,9 +8,10 @@ namespace KCAS.Admin.Data;
 
 public sealed record IalStatementFx(DateOnly StatementDate, IalFxQuote? Quote, string? Error, IalFxQuote? Sterling, string? SterlingError);
 public sealed record IalImportRequest(string FileName, byte[] Statement, IalReference[] References,
-    IalFxOverride? FxOverride = null, IalFxOverride? SterlingOverride = null);
+    IalFxOverride? FxOverride = null, IalFxOverride? SterlingOverride = null, IalAbsentPolicyDecision[]? AbsenceDecisions = null);
 public sealed record IalImportPreview(string Stamp, DateOnly Date, string FileHash, IalBalanceMatch Match, decimal? UsdRate,
-    string[] Blockers, string[] LegacyBlockers, long? SavedBatchId, IalBalanceRow[] LargeChanges, IalFxQuote? Fx, IalFxQuote? Sterling)
+    string[] Blockers, string[] LegacyBlockers, long? SavedBatchId, IalBalanceRow[] LargeChanges, IalFxQuote? Fx, IalFxQuote? Sterling,
+    IalPolicyChange[]? SavedPolicies = null)
 {
     public decimal? RateFor(string currency) => (currency == "GBP" ? Sterling : Fx)?.Value;
     public bool UsesEarlierFx => new[] { Fx, Sterling }.Any(q => q is not null && q.ObservedOn < Date);
@@ -96,6 +97,22 @@ public sealed class IalMonthlyBalanceService(IDbContextFactory<ApplicationDbCont
             valuation.ImportedAtUtc = now;
             valuation.PayloadJson = FundModelJson.Write(new HoldingSource(p.InstrumentAccount, p.Code, preview.FileHash, p.Row,
                 rate, m.PreviousUsd, m.PreviousDate, item.Currency));
+        }
+        foreach (var policy in preview.Match.PolicyChanges.Where(policy => policy.StatementZero is not null))
+        {
+            var zero = policy.StatementZero!;
+            var client = clients.Single(c => c.LegacyClientId == zero.LegacyClientId);
+            var previous = preview.Match.RetiredHoldings.First(m => m.Account.Equals(policy.Account, StringComparison.OrdinalIgnoreCase));
+            db.ClientFundValuations.Add(new ClientFundValuation
+            {
+                LegacyFundId = checked(--nextId), ClientId = client.Id, LegacyClientId = zero.LegacyClientId, KanaanId = client.KanaanId,
+                InvestmentUniqueNumber = policy.Account, CompanyClientNumber = previous.CompanyCode,
+                Administrator = IalMonthlyStatement.Administrator, CompanyDescription = IalMonthlyStatement.Provider,
+                ProductName = previous.Product, ProductType = previous.ProductType, FundName = zero.Fund,
+                FundDescription = policy.Detail, ValuationDate = preview.Date, AmountForeign = 0, AmountZar = 0,
+                OpenedBy = actor, UpdatedBy = actor, ImportedAtUtc = now,
+                PayloadJson = FundModelJson.Write(new { statementHash = preview.FileHash, policy.AbsenceDecision })
+            });
         }
         var references = request.References.Where(r => r.Name is not (IalExchangeRates.Usd or IalExchangeRates.Gbp)).ToList();
         if (preview.Fx is { } usdQuote) references.Add(new(IalExchangeRates.Usd, usdQuote.ObservedOn, usdQuote.Value));
@@ -190,21 +207,66 @@ public sealed class IalMonthlyBalanceService(IDbContextFactory<ApplicationDbCont
         var blockers = new List<string>();
         var uniqueClients = clients.GroupBy(c => c.LegacyClientId!.Value).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
         var byId = clients.ToDictionary(c => c.Id);
-        var accounts = await db.ClientInvestmentAccounts.AsNoTracking().Where(a => a.Administrator == IalMonthlyStatement.Administrator &&
+        var accounts = await db.ClientInvestmentAccounts.AsNoTracking().Where(a =>
+                (a.Administrator == IalMonthlyStatement.Administrator || a.Administrator == "International Assurance Limited PCC") &&
                 a.AccountNumber != null && (a.InvestmentDate == null || a.InvestmentDate <= statement.Date))
-            .OrderBy(a => a.Id).Select(a => new { a.ClientId, a.AccountNumber, a.SurrenderDate, a.ProductName, a.ProductType }).ToListAsync();
-        var owners = accounts.Select(a =>
+            .OrderBy(a => a.Id).Select(a => new { a.Id, a.ClientId, a.AccountNumber, a.Administrator, a.SurrenderDate,
+                a.IsFinal, a.ProductName, a.ProductType }).ToListAsync();
+        var reportedAccounts = statement.Positions.Select(p => p.Account).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var priorAccounts = maps.Select(m => m.Account).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var closureCandidates = accounts.Where(a => a.IsFinal && a.SurrenderDate <= statement.Date &&
+            priorAccounts.Contains(a.AccountNumber!.Trim()) && !reportedAccounts.Contains(a.AccountNumber.Trim())).ToArray();
+        var surrenderProof = new Dictionary<int, IalSurrenderEvidence>();
+        if (closureCandidates.Length > 0)
+        {
+            var candidateIds = closureCandidates.Select(a => a.Id).ToArray();
+            var from = closureCandidates.Min(a => a.SurrenderDate!.Value);
+            var transactions = (await db.ClientInvestmentTransactions.AsNoTracking()
+                .Where(t => candidateIds.Contains(t.ClientInvestmentAccountId) && !t.IsDeleted &&
+                    t.TransactionDate >= from && t.TransactionDate <= statement.Date)
+                .Select(t => new { t.Id, t.ClientInvestmentAccountId, t.TransactionDate, t.Description, t.InvestmentFrequency, t.IsFinal,
+                    t.WithdrawalAmountForeign, t.WithdrawalAmountZar, t.InvestmentAmountForeign, t.InvestmentAmountZar, t.BalanceForeign, t.BalanceZar })
+                .ToListAsync()).ToLookup(t => t.ClientInvestmentAccountId);
+            foreach (var account in closureCandidates)
+            {
+                var date = account.SurrenderDate!.Value;
+                var atClosure = transactions[account.Id].Where(t => t.TransactionDate >= date).ToArray();
+                if (atClosure is [var t] && t.TransactionDate == date && t.IsFinal && t.BalanceForeign == 0 &&
+                    t.BalanceZar is null or 0 && t.InvestmentAmountForeign is null or 0 && t.InvestmentAmountZar is null or 0 &&
+                    (t.WithdrawalAmountForeign > 0 || t.WithdrawalAmountZar > 0) &&
+                    string.Equals(t.InvestmentFrequency?.Trim(), "Once Off", StringComparison.OrdinalIgnoreCase) &&
+                    IalPolicyReconciliation.IsFullRepurchase(t.Description))
+                    surrenderProof.Add(account.Id, new(account.Id, t.Id, date));
+            }
+        }
+        // The full legacy administrator name supplies closure evidence only; reported holdings keep their existing matching rules.
+        var owners = accounts.Where(a => a.Administrator == IalMonthlyStatement.Administrator ||
+            !reportedAccounts.Contains(a.AccountNumber!.Trim())).Select(a =>
         {
             var client = byId.GetValueOrDefault(a.ClientId);
             var legacyId = client?.LegacyClientId ?? 0;
             return new IalPolicyOwner(a.AccountNumber!.Trim(), uniqueClients.ContainsKey(legacyId) ? legacyId : 0, client?.DisplayName ?? "",
-                a.ProductName ?? "", a.ProductType ?? "", a.SurrenderDate <= statement.Date);
+                a.ProductName ?? "", a.ProductType ?? "", a.SurrenderDate <= statement.Date, client?.Id,
+                surrenderProof.GetValueOrDefault(a.Id));
         }).ToArray();
         var archive = await IalBalanceHistory.ArchiveForPolicyMatching(db, statement.Date);
+        var absenceDecisions = new Dictionary<string, IalAbsentPolicyDecision>(StringComparer.OrdinalIgnoreCase);
+        foreach (var decision in request.AbsenceDecisions ?? [])
+        {
+            var account = decision.Account?.Trim() ?? "";
+            var reason = decision.Reason?.Trim() ?? "";
+            if (account.Length is 0 or > 256 || reason.Length is 0 or > 1000 ||
+                !absenceDecisions.TryAdd(account, new(account, reason)))
+                blockers.Add("Enter one review reason for each policy you want to record as absent.");
+        }
         var match = IalPolicyReconciliation.Match(statement, maps.Select(m => uniqueClients.ContainsKey(m.LegacyClientId) ? m : m with { LegacyClientId = 0 }).ToArray(),
             owners, archive.Where(h => h.LegacyClientId is int id && uniqueClients.ContainsKey(id)).ToArray(),
-            uniqueClients.ToDictionary(pair => pair.Key, pair => pair.Value.DisplayName));
-        if (!match.PolicyChanges.Any(p => p.Status == "Reconciled" && p.Updated + p.Added + p.Retired > 0))
+            uniqueClients.ToDictionary(pair => pair.Key, pair => pair.Value.DisplayName), absenceDecisions);
+        if (absenceDecisions.Keys.Any(account => !match.PolicyChanges.Any(p => p.AbsenceDecision is not null &&
+            p.Account.Equals(account, StringComparison.OrdinalIgnoreCase))))
+            blockers.Add("One or more selected policies can no longer be recorded as absent. Remove those selections and preview again.");
+        if (!match.PolicyChanges.Any(p => (p.Status is "Reconciled" or IalPolicyReconciliation.ConfirmedSurrender or IalPolicyReconciliation.RecordedAbsent) &&
+            p.Updated + p.Added + p.Retired > 0))
             blockers.Add("The batch needs at least one reconciled policy with a balance update.");
         if (current.Any(v => v.ValuationDate > statement.Date) ||
             (last is not null && FundModelJson.Read<IalImportReceipt>(last.DetailJson).Date > statement.Date))
@@ -224,6 +286,8 @@ public sealed class IalMonthlyBalanceService(IDbContextFactory<ApplicationDbCont
         var legacy = new List<string>();
         if (match.HasHeldPolicies || match.Matches.Length == 0)
             legacy.Add("No KanaanClients bundle for partial or empty batches. The legacy upload replaces the whole provider balance set.");
+        if (match.PolicyChanges.Any(p => p.AbsenceDecision is not null))
+            legacy.Add("No KanaanClients replacement bundle while a recorded absence still needs closure confirmation.");
         if (new[] { "MG Price", "EO Price", "SO Price" }
             .Any(name => !sameDate.Any(r => r.Name == name)))
             legacy.Add("Supply same-date MG, EO and SO prices for the KanaanClients bundle.");
@@ -232,7 +296,8 @@ public sealed class IalMonthlyBalanceService(IDbContextFactory<ApplicationDbCont
             last = last?.Id, maps, match }));
         return new(stamp, statement.Date, hash, match, usd.Quote?.Value, blockers.Distinct().ToArray(),
             legacy.ToArray(), prior?.Id, match.Matches.Where(r => r.Map.PreviousUsd is > 0 &&
-                Math.Abs(r.Native / r.Map.PreviousUsd.Value - 1) > .1m).ToArray(), usd.Quote, gbp.Quote);
+                Math.Abs(r.Native / r.Map.PreviousUsd.Value - 1) > .1m).ToArray(), usd.Quote, gbp.Quote,
+            prior is null ? null : FundModelJson.Read<IalImportReceipt>(prior.DetailJson).Policies);
     }
 
     private sealed record HoldingSource(string InstrumentAccount, string InstrumentCode, string StatementHash, int SourceRow,
