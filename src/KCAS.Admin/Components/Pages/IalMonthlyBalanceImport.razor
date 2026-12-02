@@ -1,0 +1,288 @@
+@page "/investments/monthly-balance-import"
+@rendermode InteractiveServer
+@attribute [Authorize(Policy = KcasPolicies.AdministratorOnly)]
+@using System.ComponentModel.DataAnnotations
+@using KCAS.Admin.Data
+@inject AuthenticationStateProvider Authentication
+@inject IalMonthlyBalanceService Imports
+
+<PageTitle>Monthly balance import</PageTitle>
+<div class="page-header">
+    <h1>Monthly balance import</h1>
+    <div class="d-flex flex-wrap gap-2">
+        <a class="btn btn-outline-secondary" href="/investments/monthly-balance-history">IAL balance history</a>
+        <a class="btn btn-outline-secondary" href="/investments/summary">Investment summary</a>
+    </div>
+</div>
+@if (error is not null) { <div class="alert alert-danger" role="alert">@error</div> }
+@if (batch is long batchId)
+{
+    <div class="alert alert-success" role="status">IAL batch #@batchId recorded in KCAS.</div>
+    @if (legacyReady)
+    {
+        <a class="btn btn-outline-primary mb-3" href="@($"/investments/monthly-balance-import/{batchId}/kanaanclients.zip")">
+            <i class="bi bi-download" aria-hidden="true"></i> Download KanaanClients bundle
+        </a>
+    }
+}
+
+<section class="work-area">
+    <h2>International Assurance</h2>
+    <fieldset disabled="@busy">
+        <div class="row g-3">
+            <div class="col-md-6">
+                <label class="form-label" for="ial-source">Detailed Instrument Accounts CSV</label>
+                <InputFile id="ial-source" class="form-control" accept=".csv" OnChange="SelectStatement" />
+            </div>
+            <div class="col-md-6">
+                <label class="form-label" for="ial-rates">Optional KanaanClients reference CSVs</label>
+                <InputFile id="ial-rates" class="form-control" accept=".csv" multiple OnChange="SelectReferences" />
+                @if (references.Length > 0) { <small>@string.Join(", ", references.Select(r => r.Name))</small> }
+            </div>
+        </div>
+        @if (statementFx is { } proposed)
+        {
+            <div class="mt-3" role="status">
+                <p class="mb-1"><strong>IAL statement date:</strong> @proposed.StatementDate.ToString("dd MMM yyyy")</p>
+                @foreach (var item in new[] { (Code: "USD", Quote: proposed.Quote, Error: proposed.Error),
+                    (Code: "GBP", Quote: proposed.Sterling, Error: proposed.SterlingError) })
+                {
+                    @if (item.Quote is { } quote)
+                    {
+                        <p class="mb-1"><strong>Proposed @(item.Code)/ZAR:</strong> @FormatRate(quote.Value) ZAR per @item.Code
+                            <span class="text-muted">(@(quote.ObservedOn == proposed.StatementDate ? "Observed" : "Earlier observation") @quote.ObservedOn.ToString("dd MMM yyyy"))</span>
+                            <a class="ms-2" href="@quote.SourceUrl" target="_blank" rel="noopener noreferrer">@quote.Source</a>
+                        </p>
+                    }
+                    else { <p class="mb-1"><strong>@(item.Code)/ZAR:</strong> @item.Error</p> }
+                }
+                @if (proposed.Quote is null || proposed.Sterling is null)
+                {
+                    <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="RetryRate">Retry rate lookup</button>
+                }
+            </div>
+        }
+        else if (busy && statement is null)
+        {
+            <p class="mt-3 mb-0" role="status">Reading the IAL statement and looking up its rate...</p>
+        }
+        @foreach (var option in new[] { usdOverride, gbpOverride })
+        {
+        <details @key="option.Code" class="mt-3" open="@option.Enabled" hidden="@(statementFx is null)">
+            <summary>@(option.Code)/ZAR override</summary>
+            <label class="d-block mt-2"><input type="checkbox" @bind="option.Enabled" @bind:after="ClearPreview" /> Use a sourced @(option.Code)/ZAR override</label>
+            @if (option.Enabled)
+            {
+                <div class="row g-3 mt-1">
+                    <label class="col-md-3">ZAR per @option.Code
+                        <input type="number" step="any" min="0" class="form-control" @bind="option.Value" @bind:after="ClearPreview" />
+                    </label>
+                    <label class="col-md-3">Observation date
+                        <input type="date" class="form-control" @bind="option.Date" @bind:after="ClearPreview" />
+                    </label>
+                    <label class="col-md-6">Source
+                        <input class="form-control" maxlength="300" @bind="option.Source" @bind:after="ClearPreview" />
+                    </label>
+                    <label class="col-12">Reason for override
+                        <input class="form-control" maxlength="500" @bind="option.Reason" @bind:after="ClearPreview" />
+                    </label>
+                </div>
+            }
+        </details>
+        }
+        <button class="btn btn-outline-primary mt-3" disabled="@(statement is null)" @onclick="PreviewAsync">Preview statement</button>
+    </fieldset>
+</section>
+
+@if (preview is { } p)
+{
+    <section class="work-area">
+        <h2>Review @p.Date.ToString("dd MMM yyyy")</h2>
+        <p>@p.Match.PolicyChanges.Count(r => r.Status == "Reconciled") policies reconciled ·
+            @p.Match.PolicyChanges.Count(r => r.Status == "Review") policies to review · @p.Match.Excluded source rows out of scope or below thresholds</p>
+        @if (p.SavedBatchId is long imported)
+        {
+            <p role="status">This statement was already applied as batch #@imported.</p>
+            <a class="btn btn-outline-secondary" href="@($"/investments/monthly-balance-import/{imported}/kanaanclients.zip")">Download bundle if available</a>
+        }
+        else
+        {
+            @foreach (var issue in p.Blockers) { <p class="alert alert-warning">@issue</p> }
+            @foreach (var item in new[] { (Code: "USD", Quote: p.Fx), (Code: "GBP", Quote: p.Sterling) })
+            {
+                if (item.Quote is not { } fx) continue;
+                <p><strong>@(item.Code)/ZAR used in this preview:</strong> @FormatRate(fx.Value) ZAR per @item.Code · @fx.ObservedOn.ToString("dd MMM yyyy") ·
+                    @if (fx.SourceUrl is { } sourceUrl) { <a href="@sourceUrl" target="_blank" rel="noopener noreferrer">@fx.Source</a> }
+                    else { <span>@fx.Source</span> }
+                </p>
+                @if (fx.OverrideReason is not null) { <p>Override: @fx.OverrideReason</p> }
+            }
+            @if (p.UsesEarlierFx)
+            {
+                <label class="d-block mb-3"><input type="checkbox" @bind="confirmEarlierRate" disabled="@busy" />
+                    Use the earlier FX observation dates shown above for this statement
+                </label>
+            }
+            <details class="mb-3" open>
+                <summary>Matched holdings by fund</summary>
+                <div class="table-responsive"><table class="table table-sm"><thead>
+                    <tr><th>Fund</th><th>Currency</th><th class="text-end">Holdings</th><th class="text-end">Previous native</th><th class="text-end">Statement native</th><th class="text-end">Statement ZAR</th></tr>
+                </thead><tbody>
+                @foreach (var group in p.Match.Matches.GroupBy(r => (r.Map.Fund, r.Currency)).OrderBy(g => g.Key.Fund))
+                {
+                    <tr><th scope="row">@group.Key.Fund</th><td>@group.Key.Currency</td><td class="text-end">@group.Count()</td>
+                        <td class="text-end">@group.Sum(r => r.Map.PreviousUsd).GetValueOrDefault().ToString("N2")</td>
+                        <td class="text-end">@group.Sum(r => r.Native).ToString("N2")</td>
+                        <td class="text-end">@(p.RateFor(group.Key.Currency) is decimal rate ? group.Sum(r => IalMonthlyStatement.Money(r.Native * rate)).ToString("N2") : "-")</td></tr>
+                }
+                </tbody></table></div>
+            </details>
+            @if (p.LargeChanges.Length > 0)
+            {
+                <details class="mb-3">
+                    <summary>@p.LargeChanges.Length balance changes over 10%</summary>
+                    <ul class="mt-2">@foreach (var r in p.LargeChanges) { <li>@r.Map.Account · @r.Map.Fund: @r.Currency @r.Map.PreviousUsd?.ToString("N2") to @r.Native.ToString("N2")</li> }</ul>
+                </details>
+            }
+            @if (p.Match.HasHeldPolicies)
+            {
+                <details class="mb-3" open>
+                    <summary>Policies that will not be updated</summary>
+                    <ul class="mt-2">@foreach (var policy in p.Match.PolicyChanges.Where(r => r.Status == "Review")) { <li>@policy.Account: @policy.Detail</li> }</ul>
+                    <label><input type="checkbox" @bind="keepMissing" disabled="@busy" /> Leave these policies unchanged, including any previous balances and dates</label>
+                </details>
+            }
+            @if (p.Match.RetiredHoldings.Length > 0 || p.Match.Matches.Any(r => r.Map.Id < 0))
+            {
+                <details class="mb-3">
+                    <summary>@p.Match.Matches.Count(r => r.Map.Id < 0) new holdings · @p.Match.RetiredHoldings.Length leaving the current view</summary>
+                    <div class="table-responsive"><table class="table table-sm">
+                        <thead><tr><th>Policy</th><th>Holding</th><th>Change</th></tr></thead>
+                        <tbody>
+                        @foreach (var item in p.Match.Matches.Where(r => r.Map.Id < 0))
+                        { <tr><td>@item.Map.Account</td><td>@item.Map.Fund</td><td>Add current balance</td></tr> }
+                        @foreach (var item in p.Match.RetiredHoldings)
+                        { <tr><td>@item.Account</td><td>@item.Fund</td><td>Keep in history only</td></tr> }
+                        </tbody>
+                    </table></div>
+                </details>
+            }
+            <fieldset disabled="@busy">
+                @foreach (var issue in p.LegacyBlockers) { <p class="text-muted">@issue</p> }
+                <label class="form-label" for="ial-reason">Review reason</label>
+                <textarea id="ial-reason" class="form-control" maxlength="2000" @bind="reason"></textarea>
+                <button class="btn btn-primary mt-3" disabled="@(p.Blockers.Length > 0 || p.Match.HasHeldPolicies && !keepMissing ||
+                    p.UsesEarlierFx && !confirmEarlierRate || string.IsNullOrWhiteSpace(reason))"
+                    @onclick="ApplyAsync">Apply reviewed balances</button>
+            </fieldset>
+        }
+    </section>
+}
+
+@code {
+    private byte[]? statement;
+    private string fileName = "", reason = "";
+    private string? error;
+    private long? batch;
+    private bool busy, keepMissing, legacyReady;
+    private bool confirmEarlierRate;
+    private FxOverrideForm usdOverride = new("USD"), gbpOverride = new("GBP");
+    private IalImportPreview? preview;
+    private IalStatementFx? statementFx;
+    private IalReference[] references = [];
+
+    private IalImportRequest Request() => new(fileName, statement!, references, usdOverride.Input(), gbpOverride.Input());
+
+    private void ClearPreview()
+    {
+        preview = null;
+        confirmEarlierRate = false;
+    }
+
+    private Task SelectStatement(InputFileChangeEventArgs args) => Attempt(async () =>
+    {
+        statement = null;
+        statementFx = null;
+        ClearPreview();
+        batch = null;
+        usdOverride = new("USD");
+        gbpOverride = new("GBP");
+        references = [];
+        var source = await Read(args.File);
+        statementFx = await Imports.ReadStatementFxAsync(source, (await Authentication.GetAuthenticationStateAsync()).User);
+        statement = source;
+        fileName = args.File.Name;
+    });
+
+    private Task RetryRate() => Attempt(async () =>
+    {
+        ClearPreview();
+        statementFx = await Imports.ReadStatementFxAsync(statement!, (await Authentication.GetAuthenticationStateAsync()).User);
+    });
+
+    private Task SelectReferences(InputFileChangeEventArgs args) => Attempt(async () =>
+    {
+        ClearPreview();
+        references = [];
+        var files = new List<IalReference>();
+        foreach (var file in args.GetMultipleFiles(7))
+            files.Add(IalMonthlyStatement.ReadReference(file.Name, await Read(file, 8192)));
+        references = files.ToArray();
+    });
+
+    private Task PreviewAsync() => Attempt(async () =>
+    {
+        preview = await Imports.PreviewAsync(Request(), (await Authentication.GetAuthenticationStateAsync()).User);
+        if (statementFx is { } suggested)
+            statementFx = suggested with
+            {
+                Quote = !usdOverride.Enabled && preview.Fx is not null ? preview.Fx : suggested.Quote,
+                Sterling = !gbpOverride.Enabled && preview.Sterling is not null ? preview.Sterling : suggested.Sterling
+            };
+        keepMissing = false;
+        confirmEarlierRate = false;
+    });
+
+    private Task ApplyAsync() => Attempt(async () =>
+    {
+        var id = await Imports.ApplyAsync(Request(), preview!.Stamp, keepMissing, reason,
+            (await Authentication.GetAuthenticationStateAsync()).User, confirmEarlierRate);
+        legacyReady = preview.LegacyBlockers.Length == 0;
+        batch = id;
+        preview = null;
+    });
+
+    private async Task Attempt(Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        error = null;
+        try { await action(); }
+        catch (Exception ex) when (ex is ValidationException or IOException or InvalidOperationException or Microsoft.VisualBasic.FileIO.MalformedLineException)
+        { error = ex.Message; }
+        catch (UnauthorizedAccessException) { error = "Current administrator access is required."; }
+        finally { busy = false; }
+    }
+
+    private static async Task<byte[]> Read(IBrowserFile file, int maximum = IalMonthlyStatement.MaximumBytes)
+    {
+        if (!file.Name.EndsWith(".csv", StringComparison.OrdinalIgnoreCase)) throw new ValidationException("Select a CSV file.");
+        await using var source = file.OpenReadStream(maximum);
+        using var destination = new MemoryStream();
+        await source.CopyToAsync(destination);
+        return destination.ToArray();
+    }
+
+    private static string FormatRate(decimal rate) => rate.ToString("0.############################");
+
+    private sealed class FxOverrideForm(string code)
+    {
+        public string Code { get; } = code;
+        public bool Enabled { get; set; }
+        public decimal? Value { get; set; }
+        public DateOnly? Date { get; set; }
+        public string Source { get; set; } = "";
+        public string Reason { get; set; } = "";
+        public IalFxOverride? Input() => Enabled ? new(Value, Date, Source, Reason) : null;
+    }
+}
