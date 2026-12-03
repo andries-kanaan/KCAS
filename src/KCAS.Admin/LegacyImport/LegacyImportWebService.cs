@@ -885,6 +885,10 @@ public sealed class LegacyImportWebService(
                      IalMonthlyBalanceService.Owns(mappedFund.CompanyDescription, mappedFund.Administrator)) &&
                     await IalMonthlyBalanceService.HasAppliedAsync(db, cancellationToken))
                     throw new InvalidOperationException("IAL balances are maintained through Monthly balance import.");
+                if ((AimsMonthlyBalanceService.Owns(fund.CompanyDescription, fund.Administrator) ||
+                     AimsMonthlyBalanceService.Owns(mappedFund.CompanyDescription, mappedFund.Administrator)) &&
+                    await AimsMonthlyBalanceService.HasAppliedAsync(db, cancellationToken))
+                    throw new InvalidOperationException("AIMS balances are maintained through Monthly balance import.");
                 LegacyFundValuationImportMapper.ApplyUpdatedValues(fund, mappedFund);
                 break;
 
@@ -1351,8 +1355,9 @@ public sealed class LegacyImportWebService(
         {
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
 
-            if (await IalMonthlyBalanceService.HasAppliedAsync(db, cancellationToken))
-                throw new InvalidOperationException("A legacy reset would remove native IAL balance records or their audit. Use a scoped refresh instead.");
+            if (await IalMonthlyBalanceService.HasAppliedAsync(db, cancellationToken) ||
+                await AimsMonthlyBalanceService.HasAppliedAsync(db, cancellationToken))
+                throw new InvalidOperationException("A legacy reset would remove native IAL or AIMS balance records or their audit. Use a scoped refresh instead.");
 
             await DeleteImportHistoryAsync(db, cancellationToken);
             await DeleteComplianceOperationalDataAsync(db, cancellationToken);
@@ -1425,10 +1430,15 @@ public sealed class LegacyImportWebService(
     internal static async Task DeleteImportedFundValuationDataAsync(ApplicationDbContext db, CancellationToken cancellationToken)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        if (await IalMonthlyBalanceService.HasAppliedAsync(db, cancellationToken))
+        var protectIal = await IalMonthlyBalanceService.HasAppliedAsync(db, cancellationToken);
+        var protectAims = await AimsMonthlyBalanceService.HasAppliedAsync(db, cancellationToken);
+        if (protectIal || protectAims)
         {
-            await db.ClientFundValuations.Where(v => v.CompanyDescription == null || v.Administrator == null ||
-                v.CompanyDescription != IalMonthlyStatement.Provider || v.Administrator != IalMonthlyStatement.Administrator)
+            await db.ClientFundValuations.Where(v =>
+                (!protectIal || v.CompanyDescription == null || v.Administrator == null ||
+                    v.CompanyDescription != IalMonthlyStatement.Provider || v.Administrator != IalMonthlyStatement.Administrator) &&
+                (!protectAims || v.CompanyDescription == null || v.Administrator == null ||
+                    v.CompanyDescription != AimsMonthlyBalanceService.Provider || v.Administrator != AimsMonthlyBalanceService.Administrator))
                 .ExecuteDeleteAsync(cancellationToken);
         }
         else

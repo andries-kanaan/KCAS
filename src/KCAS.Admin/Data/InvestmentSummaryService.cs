@@ -75,6 +75,7 @@ public sealed class InvestmentSummaryService(ApplicationDbContext db)
             var search = query.Search.Trim();
             filtered = filtered.Where(row =>
                 Contains(row.ClientDisplayName, search) ||
+                Contains(row.ClientShortName, search) ||
                 Contains(row.KanaanId, search) ||
                 Contains(row.FundName, search) ||
                 Contains(row.Administrator, search) ||
@@ -979,6 +980,7 @@ public sealed class InvestmentSummaryRow
     public int ClientId { get; init; }
     public string? KanaanId { get; init; }
     public string ClientDisplayName { get; init; } = "";
+    public string ClientShortName { get; init; } = "";
     public string LifecycleStatus { get; init; } = ClientLifecycleStatuses.Unreviewed;
     public int? AccountId { get; init; }
     public string? AccountNumber { get; init; }
@@ -1006,6 +1008,7 @@ public sealed class InvestmentSummaryRow
             ClientId = client.Id,
             KanaanId = client.KanaanId,
             ClientDisplayName = client.DisplayName,
+            ClientShortName = ClientNameFormatter.ShortName(client),
             LifecycleStatus = client.LifecycleStatus,
             AccountId = row.AccountId,
             AccountNumber = row.AccountNumber,

@@ -92,6 +92,7 @@ builder.Services.AddScoped<ClientBraRiskReportService>();
 builder.Services.AddScoped<ClientVisibilityService>();
 builder.Services.AddScoped<InvestmentSummaryService>();
 builder.Services.AddScoped<IalMonthlyBalanceService>();
+builder.Services.AddScoped<AimsMonthlyBalanceService>();
 builder.Services.AddScoped<IalLegacyExportService>();
 builder.Services.AddScoped<IalBalanceHistory>();
 builder.Services.AddScoped<IalExchangeRates>();
@@ -538,6 +539,20 @@ app.MapGet("/investments/performance-fees/submission.zip", async Task<IResult> (
     catch (UnauthorizedAccessException) { return Results.Forbid(); }
     catch (System.ComponentModel.DataAnnotations.ValidationException ex) { return Results.BadRequest(ex.Message); }
 }).RequireAuthorization(KcasPermissions.InvestmentsManage);
+
+app.MapGet("/investments/monthly-balance-import/aims/{id:long}/kanaanclients", async Task<IResult> (
+    long id, AimsMonthlyBalanceService imports, HttpContext context) =>
+{
+    try
+    {
+        var csv = await imports.DownloadAsync(id, context.User);
+        return csv is null ? Results.NotFound() : Results.File(csv, "text/csv; charset=utf-8", "aims.csv");
+    }
+    catch (UnauthorizedAccessException)
+    {
+        return Results.Forbid();
+    }
+}).RequireAuthorization(KcasPolicies.AdministratorOnly);
 
 app.MapGet("/investments/monthly-balance-import/{id:long}/kanaanclients.zip", async Task<IResult> (
     long id, HttpContext context, IalMonthlyBalanceService imports) =>

@@ -1,0 +1,85 @@
+@page "/investments/monthly-balance-history/aims"
+@rendermode InteractiveServer
+@attribute [Authorize(Policy = KcasPolicies.AdministratorOnly)]
+@using System.ComponentModel.DataAnnotations
+@using KCAS.Admin.Data
+@inject AuthenticationStateProvider Authentication
+@inject AimsMonthlyBalanceService Imports
+
+<PageTitle>AIMS / Glacier balance history</PageTitle>
+<div class="page-header">
+    <h1>AIMS / Glacier balance history</h1>
+    <div class="d-flex flex-wrap gap-2">
+        <a class="btn btn-outline-primary" href="/investments/monthly-balance-import/aims">AIMS / Glacier import</a>
+        @if (ClientId is int clientId)
+        {
+            <a class="btn btn-outline-secondary" href="@($"/clients/{clientId}?tab=investments")">Client investments</a>
+        }
+    </div>
+</div>
+@if (error is not null)
+{
+    <p class="alert alert-danger" role="alert">@error</p>
+}
+else if (history is { } data)
+{
+    @if (data.ClientName is { } client)
+    {
+        <p>@client &middot; <a href="/investments/monthly-balance-history/aims">All clients</a></p>
+    }
+    @if (data.Batches.Length == 0)
+    {
+        <p>No saved AIMS balances.</p>
+    }
+    else
+    {
+        <section class="work-area">
+            <h2 class="h5">Saved balances</h2>
+            <div class="table-responsive">
+                <table class="table table-sm">
+                    <thead><tr><th scope="col">Date</th><th scope="col">Source</th><th scope="col">Holdings</th><th scope="col">Policies held</th></tr></thead>
+                    <tbody>
+                        @foreach (var batch in data.Batches)
+                        {
+                            <tr><th scope="row"><a href="@BatchUrl(batch.Id)" aria-current="@(batch.Id == (BatchId ?? data.Batches[0].Id) ? "page" : null)">@batch.Date.ToString("dd MMM yyyy")</a></th>
+                                <td>@batch.Source</td><td>@batch.HoldingCount</td><td>@batch.Held</td></tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </section>
+        <section class="work-area">
+            <h2 class="h5">Holdings</h2>
+            <div class="table-responsive">
+                <table class="table table-sm">
+                    <thead><tr><th scope="col">Client</th><th scope="col">Policy</th><th scope="col">Fund</th><th scope="col">Valued on</th><th scope="col" class="text-end">Amount (R)</th></tr></thead>
+                    <tbody>
+                        @foreach (var row in data.Rows.OrderBy(r => r.ClientName).ThenBy(r => r.Policy).ThenBy(r => r.Fund))
+                        {
+                            <tr><th scope="row"><a href="@($"/clients/{row.ClientId}?tab=investments")">@row.ClientName</a></th>
+                                <td>@row.Policy</td><td>@row.Fund</td><td>@row.ValuationDate?.ToString("dd MMM yyyy")</td>
+                                <td class="text-end">@row.Amount.ToString("N2")</td></tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    }
+}
+
+@code {
+    [SupplyParameterFromQuery(Name = "batchId")] public long? BatchId { get; set; }
+    [SupplyParameterFromQuery(Name = "clientId")] public int? ClientId { get; set; }
+
+    private AimsBalanceHistory? history;
+    private string? error;
+    private string BatchUrl(long id) => $"/investments/monthly-balance-history/aims?batchId={id}" +
+        (ClientId is int client ? $"&clientId={client}" : "");
+
+    protected override async Task OnParametersSetAsync()
+    {
+        error = null;
+        try { history = await Imports.HistoryAsync(BatchId, ClientId, (await Authentication.GetAuthenticationStateAsync()).User); }
+        catch (Exception ex) when (ex is ValidationException or UnauthorizedAccessException) { error = ex.Message; }
+    }
+}

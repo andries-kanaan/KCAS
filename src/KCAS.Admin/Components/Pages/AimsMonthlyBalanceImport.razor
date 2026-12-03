@@ -1,0 +1,312 @@
+@page "/investments/monthly-balance-import/aims"
+@rendermode InteractiveServer
+@attribute [Authorize(Policy = KcasPolicies.AdministratorOnly)]
+@using System.ComponentModel.DataAnnotations
+@using KCAS.Admin.Data
+@inject AuthenticationStateProvider Authentication
+@inject AimsMonthlyBalanceService Imports
+
+<PageTitle>AIMS / Glacier monthly balance import</PageTitle>
+<div class="page-header">
+    <h1>AIMS / Glacier monthly balance import</h1>
+    <div class="d-flex flex-wrap gap-2">
+        <a class="btn btn-outline-secondary" href="/investments/monthly-balance-import">IAL import</a>
+        <a class="btn btn-outline-secondary" href="/investments/monthly-balance-history/aims">AIMS balance history</a>
+    </div>
+</div>
+@if (error is not null)
+{
+    <p class="alert alert-danger" role="alert">@error</p>
+}
+@if (latest is { } saved)
+{
+    <p role="status">
+        Latest applied batch: <a href="@($"/investments/monthly-balance-history/aims?batchId={saved.Id}")">@saved.Date.ToString("dd MMM yyyy")</a>
+        &middot; @saved.HoldingCount holdings
+        @if (saved.Held > 0) { <span>&middot; @saved.Held policies held; KanaanClients export unavailable</span> }
+        @if (saved.RecordedAbsent > 0) { <span>&middot; @saved.RecordedAbsent recorded absent at zero; administrator follow-up pending</span> }
+    </p>
+    @if (saved.LegacyReady)
+    {
+        <a class="btn btn-outline-primary mb-3" href="@Export(saved.Id)"><i class="bi bi-download" aria-hidden="true"></i> Download aims.csv</a>
+    }
+}
+
+<section class="work-area">
+    <h2>Statement</h2>
+    <fieldset disabled="@busy">
+        <div class="row g-3">
+            <div class="col-md-6">
+                <label for="aims-bulk" class="form-label">Client Market Values Per Fund workbook</label>
+                <InputFile id="aims-bulk" class="form-control" accept=".xlsx" OnChange="ChooseBulk" />
+                @if (bulk is not null) { <span class="form-text">@bulk.Name</span> }
+            </div>
+            <div class="col-md-6">
+                <label for="aims-monthly-date" class="form-label">Valuation date from the AIMS portal</label>
+                <input id="aims-monthly-date" class="form-control" type="date" @bind="date" @bind:after="Invalidate" />
+            </div>
+            <div class="col-md-6">
+                <label for="aims-supplements" class="form-label">Same-date reports for missing policies (optional)</label>
+                <InputFile id="aims-supplements" class="form-control" accept=".xlsx" multiple OnChange="ChooseSupplements" />
+                @if (supplements.Length > 0)
+                {
+                    <span class="form-text">@supplements.Length supplemental reports selected</span>
+                    <button class="btn btn-sm btn-outline-secondary ms-2" type="button" @onclick="ClearSupplements">Clear reports</button>
+                }
+            </div>
+            <div class="col-md-6">
+                <label for="aims-exclusions" class="form-label">Out-of-scope AIMS client numbers (one per line, optional)</label>
+                <textarea id="aims-exclusions" class="form-control" rows="2" @bind="exclusions" @bind:event="oninput" @bind:after="Invalidate"></textarea>
+            </div>
+        </div>
+        <button type="button" class="btn btn-primary mt-3" disabled="@(bulk is null || date is null)" @onclick="PreviewAsync">Review statement</button>
+    </fieldset>
+</section>
+
+@if (preview is { } p)
+{
+    <section class="work-area">
+        <h2>Review @p.Date.ToString("dd MMM yyyy")</h2>
+        <p>@p.Sources.Sum(s => s.RowCount) source rows &middot; @p.Policies.Count(r => r.Status == "Reconciled") policies reconciled &middot;
+            @p.Policies.Count(r => r.Held) policies to review &middot; @p.Policies.Count(r => r.Status == "Confirmed surrender") confirmed surrenders &middot;
+            @p.Policies.Count(r => r.Status == AimsMonthlyBalanceService.RecordedAbsent) recorded absent at zero</p>
+        <p>@p.ExcludedSourceRows source rows excluded by scope &middot; @p.BelowThreshold fund totals below thresholds</p>
+        @foreach (var issue in p.Blockers) { <p class="alert alert-warning">@issue</p> }
+        <label for="aims-policy-search" class="form-label">Find policy or client in this review</label>
+        <input id="aims-policy-search" type="search" class="form-control mb-3" @bind="policySearch" @bind:event="oninput"
+               placeholder="Policy number, client name or investor number" />
+        @if (!string.IsNullOrWhiteSpace(policySearch))
+        {
+            var query = policySearch.Trim();
+            var matches = p.Policies.Where(r => Contains(r.Policy, query) || Contains(r.FullClientName ?? r.Client, query) ||
+                Contains(r.ShortClientName, query) ||
+                Contains(r.CompanyCode, query)).ToArray();
+            @if (matches.Length == 0)
+            {
+                <p role="status">No matching policies in this review.</p>
+            }
+            else
+            {
+                @PolicyTable(matches)
+            }
+        }
+        @if (p.SavedBatchId is long id)
+        {
+            <p role="status">Already applied as batch #@id.</p>
+        }
+        else
+        {
+            @if (p.Policies.Any(r => r.CanRecordAbsent))
+            {
+                <details class="mb-3" open="@absencesChanged">
+                    <summary>Record missing policies at zero</summary>
+                    <p class="mt-2">Use only after contacting the administrator. This records a dated zero in KCAS and includes it in the KanaanClients replacement once the batch is complete. It does not record a surrender or transfer.</p>
+                    <fieldset disabled="@busy">
+                        @foreach (var row in p.Policies.Where(r => r.CanRecordAbsent))
+                        {
+                            var choice = absenceChoices[row.Policy];
+                            var controlId = $"aims-zero-{row.Policy}";
+                            <div class="mb-2" @key="row.Policy">
+                                <div class="form-check">
+                                    <input id="@controlId" type="checkbox" class="form-check-input" @bind="choice.Selected" @bind:after="AbsenceChanged" />
+                                    <label for="@controlId" class="form-check-label">@row.Policy (@ClientLabel(row)): record absent at zero</label>
+                                </div>
+                                @if (choice.Selected)
+                                {
+                                    <label for="@(controlId + "-reference")" class="form-label">Administrator email or follow-up reference</label>
+                                    <input id="@(controlId + "-reference")" class="form-control" maxlength="1000" @bind="choice.Reference"
+                                           @bind:event="oninput" @bind:after="AbsenceChanged" />
+                                }
+                            </div>
+                        }
+                        <button type="button" class="btn btn-outline-primary" @onclick="PreviewAsync" disabled="@(!absencesChanged)">Review absence choices</button>
+                    </fieldset>
+                </details>
+            }
+            @if (absencesChanged)
+            {
+                <p class="alert alert-warning" role="status">Review the updated absence choices before applying.</p>
+            }
+            @if (string.IsNullOrWhiteSpace(policySearch))
+            {
+                @if (p.HasHeld)
+                {
+                    <h3 class="h5">Policies that will keep their previous balances</h3>
+                    @PolicyTable(p.Policies.Where(r => r.Held))
+                }
+                <details class="mb-3" open="@(p.Policies.Any(r => r.Changed && !r.Held))">
+                    <summary>Material changes, holdings added or removed, and exclusions</summary>
+                    @PolicyTable(p.Policies.Where(r => !r.Held && (r.Changed || r.Status != "Reconciled")))
+                </details>
+                <details class="mb-3">
+                    <summary>Other reconciled policies</summary>
+                    @PolicyTable(p.Policies.Where(r => !r.Held && !r.Changed && r.Status == "Reconciled"))
+                </details>
+            }
+            @if (p.Blockers.Length == 0)
+            {
+                <fieldset disabled="@busy">
+                    @if (p.HasHeld)
+                    {
+                        <div class="form-check mb-3">
+                            <input id="aims-hold" type="checkbox" class="form-check-input" @bind="retainHeld" />
+                            <label for="aims-hold" class="form-check-label">Keep unresolved policies at their previous dates and balances. Do not prepare a KanaanClients replacement.</label>
+                        </div>
+                    }
+                    <label for="aims-approve-reason" class="form-label">Review reason</label>
+                    <textarea id="aims-approve-reason" class="form-control mb-3" rows="2" maxlength="2000" @bind="reason" @bind:event="oninput"></textarea>
+                    <button class="btn btn-primary" type="button" disabled="@(absencesChanged || string.IsNullOrWhiteSpace(reason) || (p.HasHeld && !retainHeld))"
+                            @onclick="ApplyAsync">@(p.HasHeld ? "Apply reconciled policies only" : "Apply AIMS balances")</button>
+                </fieldset>
+            }
+        }
+    </section>
+}
+
+@code {
+    private AimsStatementUpload? bulk;
+    private AimsStatementUpload[] supplements = [];
+    private DateOnly? date;
+    private AimsBalancePreview? preview;
+    private AimsBalanceBatch? latest;
+    private bool busy;
+    private bool retainHeld;
+    private bool absencesChanged;
+    private readonly Dictionary<string, AbsenceChoice> absenceChoices = new(StringComparer.OrdinalIgnoreCase);
+    private string exclusions = "";
+    private string reason = "";
+    private string policySearch = "";
+    private string? error;
+
+    private static string Export(long id) => $"/investments/monthly-balance-import/aims/{id}/kanaanclients";
+    private static string ClientLabel(AimsPolicyReview row) => row.ShortClientName ?? row.FullClientName ?? row.Client;
+    private static bool Contains(string? value, string query) => value?.Contains(query, StringComparison.OrdinalIgnoreCase) == true;
+
+    override protected Task OnInitializedAsync() => Attempt(async () =>
+    {
+        var user = (await Authentication.GetAuthenticationStateAsync()).User;
+        exclusions = string.Join(Environment.NewLine, await Imports.SavedExclusionsAsync(user));
+        await RefreshLatest();
+    });
+
+    private async Task RefreshLatest()
+    {
+        var user = (await Authentication.GetAuthenticationStateAsync()).User;
+        latest = await Imports.LatestBatchAsync(user);
+    }
+
+    private Task ChooseBulk(InputFileChangeEventArgs args) => Attempt(async () =>
+    {
+        Invalidate();
+        bulk = null;
+        bulk = await Read(args.File);
+    });
+
+    private Task ChooseSupplements(InputFileChangeEventArgs args) => Attempt(async () =>
+    {
+        Invalidate();
+        supplements = [];
+        var files = args.GetMultipleFiles(15);
+        if (files.Sum(f => f.Size) > 24L * 1024 * 1024)
+            throw new ValidationException("Supplemental reports must total no more than 24 MB.");
+        var selected = new List<AimsStatementUpload>();
+        foreach (var file in files) selected.Add(await Read(file));
+        supplements = selected.ToArray();
+    });
+
+    private void ClearSupplements()
+    {
+        supplements = [];
+        Invalidate();
+    }
+
+    private static async Task<AimsStatementUpload> Read(IBrowserFile file)
+    {
+        await using var stream = file.OpenReadStream(AimsMarketValueStatement.MaxBytes);
+        using var buffer = new MemoryStream();
+        await stream.CopyToAsync(buffer);
+        return new(file.Name, buffer.ToArray());
+    }
+
+    private AimsBalanceRequest Request() => new(date!.Value, bulk!, supplements,
+        exclusions.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries),
+        absenceChoices.Where(p => p.Value.Selected).Select(p => new AimsAbsenceDecision(p.Key, p.Value.Reference)).ToArray());
+
+    private Task PreviewAsync() => Attempt(async () =>
+    {
+        retainHeld = false;
+        absencesChanged = true;
+        if (bulk is not null && date.HasValue)
+        {
+            var result = await Imports.PreviewAsync(Request(), (await Authentication.GetAuthenticationStateAsync()).User);
+            foreach (var policy in result.Policies.Where(p => p.CanRecordAbsent))
+                absenceChoices.TryAdd(policy.Policy, new());
+            foreach (var policy in absenceChoices.Keys.Where(key => !result.Policies.Any(p =>
+                p.CanRecordAbsent && p.Policy.Equals(key, StringComparison.OrdinalIgnoreCase))).ToArray())
+                absenceChoices.Remove(policy);
+            preview = result;
+            absencesChanged = false;
+        }
+    });
+
+    private Task ApplyAsync() => Attempt(async () =>
+    {
+        if (preview is not { } p || bulk is null || !date.HasValue || absencesChanged) return;
+        var id = await Imports.ApplyAsync(Request(), p.Stamp, reason, retainHeld,
+            (await Authentication.GetAuthenticationStateAsync()).User);
+        preview = p with { SavedBatchId = id };
+        await RefreshLatest();
+    });
+
+    private void Invalidate() { preview = null; retainHeld = false; absencesChanged = false; absenceChoices.Clear(); }
+    private void AbsenceChanged() { absencesChanged = true; retainHeld = false; }
+
+    private sealed class AbsenceChoice
+    {
+        public bool Selected { get; set; }
+        public string Reference { get; set; } = "";
+    }
+
+    private async Task Attempt(Func<Task> work)
+    {
+        if (busy) return;
+        busy = true;
+        error = null;
+        try { await work(); }
+        catch (Exception ex) when (ex is ValidationException or IOException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            error = ex.Message;
+        }
+        finally { busy = false; }
+    }
+
+    private RenderFragment PolicyTable(IEnumerable<AimsPolicyReview> rows) => @<div class="table-responsive">
+        <table class="table table-sm">
+            <thead><tr><th scope="col">Policy</th><th scope="col">Client</th><th scope="col">Status</th><th scope="col">Previous (R)</th>
+                <th scope="col">Reported (R)</th><th scope="col">After import (R)</th><th scope="col">Holdings</th><th scope="col">Review</th></tr></thead>
+            <tbody>
+                @foreach (var row in rows)
+                {
+                    <tr><th scope="row">@row.Policy</th><td>
+                        @if (row.MatchedClientId is int clientId)
+                        {
+                            <a href="@($"/clients/{clientId}?tab=investments")" title="@row.FullClientName">@ClientLabel(row)</a>
+                        }
+                        else
+                        {
+                            @ClientLabel(row)
+                        }
+                        @if (row.CompanyCode is not null) { <small class="d-block text-muted">@row.CompanyCode</small> }
+                        </td>
+                        <td>@row.Status</td><td>@row.Previous.ToString("N2")</td><td>@row.Reported.ToString("N2")</td><td>@row.Current.ToString("N2")</td>
+                        <td>@row.Added added, @row.Removed removed</td><td>@row.Detail
+                            @if (row.AbsenceReference is not null)
+                            {
+                                <small class="d-block text-muted">@row.AbsenceReference</small>
+                            }
+                        </td></tr>
+                }
+            </tbody>
+        </table>
+    </div>;
+}
