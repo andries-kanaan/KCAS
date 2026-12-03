@@ -119,6 +119,45 @@ public class Client
 
 public static class ClientNameFormatter
 {
+    public static string ShortName(Client client)
+    {
+        var surname = client.SurnameOrEntityName.Trim();
+        var name = client.FullName?.Trim();
+        var display = client.DisplayName.Trim();
+        if (client.ClientCategory != ClientCategories.NaturalPerson || surname.Length == 0 ||
+            IsJointName(name) || IsJointName(display))
+        {
+            return display.Length > 0 ? display : (name ?? surname);
+        }
+
+        var initials = new string((client.Initials ?? "").Where(c => c != '.' && !char.IsWhiteSpace(c)).ToArray());
+        if (initials.Length == 0 || !initials.All(char.IsLetter))
+        {
+            var given = string.IsNullOrEmpty(name) ? display : name;
+            if (given.Equals(surname, StringComparison.OrdinalIgnoreCase))
+            {
+                return surname;
+            }
+            if (given.EndsWith(" " + surname, StringComparison.OrdinalIgnoreCase))
+            {
+                given = given[..^(surname.Length + 1)];
+            }
+            var nickname = given.IndexOf('(');
+            if (nickname >= 0)
+            {
+                given = given[..nickname];
+            }
+            initials = string.Concat(given.Split([' ', '\t', '-', '.'], StringSplitOptions.RemoveEmptyEntries)
+                .Where(word => char.IsLetter(word[0])).Select(word => word[0]));
+        }
+
+        return initials.Length == 0 ? surname : $"{initials.ToUpperInvariant()} {surname}";
+    }
+
+    private static bool IsJointName(string? name) => name is not null &&
+        (name.Contains('&') || name.Contains('+') || name.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Any(word => word.Equals("and", StringComparison.OrdinalIgnoreCase) || word.Equals("en", StringComparison.OrdinalIgnoreCase)));
+
     public static string FullNameAndSurname(Client client)
     {
         var fullName = client.FullName?.Trim();

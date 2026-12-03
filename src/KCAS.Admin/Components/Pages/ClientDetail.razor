@@ -566,6 +566,7 @@ else
                 <a class="btn btn-outline-secondary btn-sm" href="@($"/investments/summary?clientId={Id}")">Investment Summary (IS)</a>
                 <AuthorizeView Policy="@KcasPolicies.AdministratorOnly">
                     <a class="btn btn-outline-secondary btn-sm" href="@($"/investments/monthly-balance-history?clientId={Id}")">IAL balance history</a>
+                    <a class="btn btn-outline-secondary btn-sm" href="@($"/investments/monthly-balance-history/aims?clientId={Id}")">AIMS balance history</a>
                 </AuthorizeView>
                 <AuthorizeView Policy="@KcasPermissions.InvestmentsManage">
                     <Authorized>

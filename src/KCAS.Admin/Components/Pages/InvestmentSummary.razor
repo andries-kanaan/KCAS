@@ -198,7 +198,7 @@
                     @foreach (var row in model.Rows)
                     {
                         <tr class="@(row.NeedsStatusCorrection ? "table-warning" : "")">
-                            <td><a href="@($"/clients/{row.ClientId}")">@row.ClientDisplayName</a></td>
+                            <td><a href="@($"/clients/{row.ClientId}?tab=investments")">@row.ClientShortName</a></td>
                             <td>@Display(row.KanaanId)</td>
                             <td><span class="@LifecycleBadge(row.LifecycleStatus)">@row.LifecycleStatus</span></td>
                             <td>
