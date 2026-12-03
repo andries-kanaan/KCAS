@@ -638,6 +638,7 @@ else
                         {
                             var activeTransactions = account.Transactions.Where(transaction => !transaction.IsDeleted).ToList();
                             var latestTransaction = LatestTransaction(account);
+                            var latestWithdrawal = InvestmentWithdrawalDisplay.LatestInstruction(activeTransactions, DateOnly.FromDateTime(DateTime.Today));
                             var currentValuations = CurrentValuations(account).ToList();
                             var currentValueZar = SumValues(currentValuations, valuation => valuation.AmountZar);
                             var currentValueForeign = ForeignAccountTotal(currentValuations);
@@ -650,6 +651,11 @@ else
                                 <td>
                                     <strong>@Display(account.AccountNumber)</strong>
                                     <div class="text-muted small">@InvestmentAccountSource(account)</div>
+                                    @if (latestWithdrawal is not null)
+                                    {
+                                        <div class="small mt-1">Withdrawal instruction: <strong>@InvestmentWithdrawalDisplay.Label(latestWithdrawal, ForeignCurrencyCode(account.FundName))</strong></div>
+                                        <div class="text-muted small">Dated @Date(latestWithdrawal.TransactionDate)</div>
+                                    }
                                     <AuthorizeView Policy="@KcasPermissions.InvestmentsView">
                                         <Authorized><a href="@($"/clients/{Id}/investments/{account.Id}/returns")">Investment returns</a></Authorized>
                                     </AuthorizeView>
@@ -781,11 +787,7 @@ else
                                                                     }
                                                                 </td>
                                                                 <td>
-                                                                    <div>@Money(transaction.WithdrawalAmountZar)</div>
-                                                                    @if (transaction.WithdrawalAmountForeign.HasValue && transaction.WithdrawalAmountForeign.Value != 0)
-                                                                    {
-                                                                        <div class="text-muted small">@ForeignMoney(transaction.WithdrawalAmountForeign, ForeignCurrencyCode(account.FundName))</div>
-                                                                    }
+                                                                    @(InvestmentWithdrawalDisplay.Label(transaction, ForeignCurrencyCode(account.FundName)) ?? "-")
                                                                 </td>
                                                                 <td>
                                                                     <div>@Money(transaction.BalanceZar)</div>
@@ -924,6 +926,10 @@ else
                                                     {
                                                         <li class="mb-2">
                                                             <strong>@Date(transaction.TransactionDate)</strong> — @Display(transaction.Description)
+                                                            @if (InvestmentWithdrawalDisplay.Label(transaction, ForeignCurrencyCode(account.FundName)) is { } withdrawal)
+                                                            {
+                                                                <div>Withdrawal: @withdrawal</div>
+                                                            }
                                                             <div>
                                                                 Balance: @Money(transaction.BalanceZar)
                                                                 @if (transaction.BalanceForeign.HasValue && transaction.BalanceForeign.Value != 0)
