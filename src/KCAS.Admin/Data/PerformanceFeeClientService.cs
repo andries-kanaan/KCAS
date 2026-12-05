@@ -122,7 +122,7 @@ public sealed partial class PerformanceFeeService
             if (cp is { Wraps.Count: 0 }) throw new ValidationException($"{item.Number}: allocate the existing pooled checkpoint to evidenced wraps first.");
             var preparation = item.Ledger.Prepare(FeeJson.Read<FeePreparation>(profile.PreparationJson), cp);
             ApplyCoveredMandate(preparation, item.Account!.Id, termSources);
-            ApplySharedPolicy(preparation, policy);
+            ApplyAutomaticConvention(preparation, policy);
             ApplyBenchmarks(preparation, rates);
             if (preparation.Wraps.All(x => x.Input.FeePercent == 0 && x.Input.ZeroRateConfirmed))
             {
@@ -143,6 +143,9 @@ public sealed partial class PerformanceFeeService
         var continuity = transferReason + (automatic.Count > 0 ? " Recorded same-client mandate coverage and exact paired administrator unit-transfer rows." : "");
         ApplyAccountTransfers(workspace, inputs, allConfirmed, continuity, actor);
         ApplyCapitalRoutes(workspace, inputs, confirmedTransfers, transferReason, actor);
+        var reviewedAt = DateTime.UtcNow;
+        foreach (var item in selected)
+            ApplyAutomaticScopeEntryReviews(inputs[item.Number], item.Ledger, reviewedAt);
         // Tie only actual carried transfers, not unrelated accounts merely uploaded in the same workbook.
         foreach (var (number, input) in inputs)
             input.AccountDependencies = inputs.Where(x => x.Key != number && x.Value.AccountTransferDecisions.Any(d => input.AccountTransferDecisions.Any(i => i.Key == d.Key)))
@@ -173,7 +176,7 @@ public sealed partial class PerformanceFeeService
         int[] accountIds, string[] confirmedTransfers, string transferReason, List<FeeCpiObservation> rates, FeeSharedPolicy? policy) => Hash(FeeJson.Write(new
     {
         // Bump when statement preparation/calculation rules change so earlier cached drafts rebuild.
-        Algorithm = "ClientStatementPreparationV8FundSpecific", SharedPolicy = policy,
+        Algorithm = "ClientStatementPreparationV9AutomaticEvidence", SharedPolicy = policy,
         Accounts = accountIds.Order(), Transfers = confirmedTransfers.Order(),
         TransferReason = confirmedTransfers.Length == 0 ? "" : transferReason,
         Sources = workspace.Sources.Select(x => new { x.Receipt.FileName, x.Receipt.Sha256 }).OrderBy(x => x.Sha256),

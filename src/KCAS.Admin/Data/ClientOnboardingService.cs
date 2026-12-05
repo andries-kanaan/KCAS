@@ -193,7 +193,11 @@ public sealed class ClientOnboardingService(IDbContextFactory<ApplicationDbConte
         var client = await db.Clients.AsNoTracking().SingleAsync(x => x.Id == clientId);
         var sanctionsBlockers = await ClientSanctionsCoverageService.BlockersAsync(db, clientId);
         if (sanctionsBlockers.Count > 0) throw new ValidationException(string.Join(" ", sanctionsBlockers));
-        if (!client.RequiresClientAcceptance) return; // Explicit transition: no invented acceptance for existing relationships.
+        if (client.LifecycleStatus == ClientLifecycleStatuses.Closed)
+            throw new ValidationException("This relationship is closed. Record a supported reopening and complete a fresh acceptance review before new business.");
+        if (client.LifecycleStatus == ClientLifecycleStatuses.Inactive)
+            throw new ValidationException("This relationship is inactive. Record the supported return to Current and complete a fresh acceptance review before new business.");
+        if (!client.RequiresClientAcceptance && client.LifecycleStatus != ClientLifecycleStatuses.Prospect) return;
         var model = await BuildAsync(db, clientId, tracked: false);
         if (!model.IsAccepted) throw new ValidationException("Complete the current client checks and obtain KI acceptance before approved issue or implementation.");
     }

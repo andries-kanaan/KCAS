@@ -127,6 +127,7 @@ builder.Services.AddScoped<ClientEvidenceReadinessService>();
 builder.Services.AddScoped<ClientEntityOwnershipService>();
 builder.Services.AddScoped<ClientRiskAssessmentService>();
 builder.Services.AddScoped<ClientOperationalVerificationService>();
+builder.Services.AddScoped<ClientPopulationSnapshot>();
 builder.Services.AddScoped<ClientComplianceReviewService>();
 builder.Services.AddScoped<ClientAdviceService>();
 builder.Services.AddScoped<ClientAdvicePreparationService>();
@@ -492,6 +493,22 @@ app.MapGet("/investments/performance-fees/{profileId:int}/claims/{claimId:int}/p
     catch (InvalidOperationException) { return Results.NotFound(); }
 }).RequireAuthorization(KcasPolicies.PerformanceFeesView);
 
+app.MapGet("/investments/performance-fees/{profileId:int}/mandates/{key}.pdf", async Task<IResult> (
+    int profileId, string key, HttpContext context, PerformanceFeeService service) =>
+{
+    if (key.Length != 64 || !key.All(Uri.IsHexDigit)) return Results.NotFound();
+    try
+    {
+        var file = await service.OpenMandateDocumentAsync(profileId, key, context.User);
+        if (file is null) return Results.NotFound();
+        context.Response.Headers.CacheControl = "private, no-store";
+        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        return Results.File(file, "application/pdf", enableRangeProcessing: true);
+    }
+    catch (UnauthorizedAccessException) { return Results.Forbid(); }
+    catch (InvalidOperationException) { return Results.NotFound(); }
+}).RequireAuthorization(KcasPolicies.PerformanceFeesView);
+
 app.MapGet("/investments/performance-fees/{profileId:int}/statements/{statementId:int}/original.xlsx", async Task<IResult> (
     int profileId, int statementId, HttpContext context, PerformanceFeeService service) =>
 {
@@ -659,6 +676,14 @@ app.MapGet("/advice/transfers/{packageId}/download", async Task<IResult> (
         ? Results.NotFound()
         : Results.File(package.Path, "application/vnd.kcas.client-advice", package.FileName);
 }).RequireAuthorization(KcasPolicies.AdministratorOnly);
+
+app.MapGet("/clients/operational-review/population.zip", async Task<IResult> (
+    HttpContext context, ClientPopulationSnapshot population, CancellationToken cancellationToken) =>
+{
+    context.Response.Headers.CacheControl = "no-store";
+    var snapshot = await population.ExportAsync(context.Request.Host.Value ?? "Not recorded", cancellationToken);
+    return Results.File(snapshot.Contents, "application/zip", snapshot.FileName);
+}).RequireAuthorization(KcasPolicies.AdministratorOnly, KcasPermissions.ClientsView);
 
 app.MapGet("/compliance/client-risk/register.csv", async Task<IResult> (
     HttpContext context,

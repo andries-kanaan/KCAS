@@ -90,11 +90,12 @@ public sealed partial class PerformanceFeeService
         var policy = await SharedPolicy(db);
         ApplyCoveredMandate(input, profile.ClientInvestmentAccountId, (await ClientProfiles(db, profile.Account.ClientId)).Select(x =>
         { var source = FeeJson.Read<FeePreparation>(x.PreparationJson); ApplySharedPolicy(source, policy); source.MandateSourceAccountId = x.ClientInvestmentAccountId; return source; }));
-        ApplySharedPolicy(input, policy);
+        ApplyAutomaticConvention(input, policy);
         ApplyBenchmarks(input, await CpiObservations(db));
-        // Ledger-generated unresolved review points cannot be supplied through the public draft editor.
+        ApplyAutomaticScopeEntryReviews(input, ledger, DateTime.UtcNow);
+        // Ledger-generated review points cannot be supplied through the public draft editor.
         var claim = SavePreparation(profile, input,
-            $"Prepared separate wrap calculations from {ledger.Rows.Count} preserved administrator rows; {ledger.DuplicateRows} overlapping rows ignored. Income reinvestments and ordinary fees are not client capital. Actual statement cutoffs and unresolved continuity/valuation gaps are retained. Mandate, CPI, VAT and prior-fee confirmations have not been inferred.", actor, "KCAS", reviewPointChange: true);
+            $"Prepared separate wrap calculations from {ledger.Rows.Count} preserved administrator rows; {ledger.DuplicateRows} overlapping rows ignored. Income reinvestments and ordinary fees are not client capital. Matching adopted conventions and evidenced scope entries are checked automatically. Actual statement cutoffs and unresolved gaps are retained.", actor, "KCAS", reviewPointChange: true);
         await db.SaveChangesAsync();
         return claim.Id;
     }

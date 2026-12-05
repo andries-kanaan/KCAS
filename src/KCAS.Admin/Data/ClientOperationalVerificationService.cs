@@ -85,7 +85,24 @@ public sealed class ClientOperationalVerificationService(ApplicationDbContext db
             .OrderBy(item => item.Status == ClientVerificationStatuses.Pending ? 0 : 1)
             .ThenByDescending(item => item.CreatedAtUtc)
             .ToListAsync();
-        return new ClientOperationalReviewModel { Client = client, VerificationItems = items };
+        return new ClientOperationalReviewModel { Client = client, VerificationItems = items,
+            RelationshipEnd = await LoadRelationshipEndAsync(db, client) };
+    }
+
+    internal static async Task<ClientRelationshipEnd?> LoadRelationshipEndAsync(
+        ApplicationDbContext db, Client client, CancellationToken cancellationToken = default)
+    {
+        if (client.LifecycleStatus != ClientLifecycleStatuses.Closed) return null;
+        var payload = await db.ComplianceAuditEvents.AsNoTracking()
+            .Where(e => e.EntityType == nameof(Client) && e.EntityId == client.Id &&
+                (e.Action == "LifecycleClassified" || e.Action == "ClientClassificationImported"))
+            .OrderByDescending(e => e.Id).Select(e => e.NewValueJson).FirstOrDefaultAsync(cancellationToken);
+        if (payload is null) return null;
+        using var json = JsonDocument.Parse(payload);
+        if (!json.RootElement.TryGetProperty("RelationshipEnd", out var end) &&
+            !json.RootElement.TryGetProperty("relationshipEnd", out end)) return null;
+        return end.ValueKind == JsonValueKind.Object
+            ? end.Deserialize<ClientRelationshipEnd>(new JsonSerializerOptions(JsonSerializerDefaults.Web)) : null;
     }
 
     public async Task ClassifyLifecycleAsync(
@@ -103,6 +120,29 @@ public sealed class ClientOperationalVerificationService(ApplicationDbContext db
 
         var client = await db.Clients.SingleOrDefaultAsync(item => item.Id == clientId)
             ?? throw new KeyNotFoundException("Client not found.");
+        if (request.Status == ClientLifecycleStatuses.Prospect && client.LifecycleStatus != ClientLifecycleStatuses.Prospect &&
+            (client.LifecycleStatus != ClientLifecycleStatuses.Unreviewed ||
+             await db.ClientInvestmentAccounts.AnyAsync(a => a.ClientId == clientId) ||
+             await db.ClientFundValuations.AnyAsync(v => v.ClientId == clientId)))
+            throw new ValidationException("Only a new or unclassified enquiry without investment records can be marked Prospect.");
+        ClientRelationshipEnd? relationshipEnd = null;
+        if (request.Status == ClientLifecycleStatuses.Closed)
+        {
+            if (request.EndedOn is not { } endedOn || endedOn > DateOnly.FromDateTime(DateTime.Today) ||
+                string.IsNullOrWhiteSpace(request.EndEvidence) || request.EndEvidence.Trim().Length > 1000)
+                throw new ValidationException("Enter the actual relationship end date and a supporting evidence reference (up to 1,000 characters).");
+            relationshipEnd = new(endedOn, request.EndEvidence.Trim());
+        }
+        if (client.LifecycleStatus == ClientLifecycleStatuses.Prospect && ClientLifecycleStatuses.IsContinuingRelationship(request.Status))
+            await ClientOnboardingService.RequireAcceptedAsync(db, clientId);
+        if ((request.Status == ClientLifecycleStatuses.Current && client.LifecycleStatus == ClientLifecycleStatuses.Inactive) ||
+            (ClientLifecycleStatuses.IsContinuingRelationship(request.Status) &&
+                client.LifecycleStatus is ClientLifecycleStatuses.Closed or ClientLifecycleStatuses.Historical))
+        {
+            client.RequiresClientAcceptance = true;
+            var onboarding = await db.ClientOnboardingProfiles.SingleOrDefaultAsync(profile => profile.ClientId == clientId);
+            if (onboarding is not null) onboarding.Version = Guid.NewGuid().ToString("N");
+        }
         if (request.Status == ClientLifecycleStatuses.Duplicate)
         {
             if (!request.DuplicateOfClientId.HasValue || request.DuplicateOfClientId == clientId ||
@@ -125,7 +165,8 @@ public sealed class ClientOperationalVerificationService(ApplicationDbContext db
         client.LifecycleReason = request.Reason.Trim();
         client.LifecycleReviewedAtUtc = DateTime.UtcNow;
         client.LifecycleReviewedBy = user;
-        client.IsActive = request.Status == ClientLifecycleStatuses.Current;
+        client.IsActive = ClientLifecycleStatuses.IsContinuingRelationship(request.Status);
+        client.RequiresClientAcceptance |= request.Status == ClientLifecycleStatuses.Prospect;
         client.UpdatedAtUtc = DateTime.UtcNow;
         db.ComplianceAuditEvents.Add(CreateAudit(
             client.Id,
@@ -137,7 +178,8 @@ public sealed class ClientOperationalVerificationService(ApplicationDbContext db
             {
                 client.LifecycleStatus,
                 client.DuplicateOfClientId,
-                client.IsActive
+                client.IsActive,
+                RelationshipEnd = relationshipEnd
             })));
         await db.SaveChangesAsync();
     }

@@ -24,7 +24,9 @@ public sealed class ClientOnboardingServiceTests(KcasWebApplicationFactory facto
         var actor = await ActorAsync(scope, KcasRoles.Administrator, KcasRoles.ComplianceAdministrator);
         var id = await scope.ServiceProvider.GetRequiredService<ClientOperationsService>().SaveClientAsync(new()
         { DisplayName = "Onboarding test " + Guid.NewGuid(), SurnameOrEntityName = "Synthetic prospect" });
-        Assert.True((await db.Clients.AsNoTracking().SingleAsync(x => x.Id == id)).RequiresClientAcceptance);
+        var prospect = await db.Clients.AsNoTracking().SingleAsync(x => x.Id == id);
+        Assert.True(prospect.RequiresClientAcceptance);
+        Assert.Equal(ClientLifecycleStatuses.Prospect, prospect.LifecycleStatus);
         await service.RequestCodexAsync(id, "Initial check", actor);
         await service.RequestCodexAsync(id, "Duplicate visit", actor);
         var page = await service.LoadAsync(id, actor);
@@ -213,7 +215,7 @@ public sealed class ClientOnboardingServiceTests(KcasWebApplicationFactory facto
         await db.SaveChangesAsync();
         var id = await ReadyAsync(scope, actor);
         var client = await db.Clients.SingleAsync(x => x.Id == id);
-        client.LifecycleStatus = ClientLifecycleStatuses.Unreviewed;
+        client.LifecycleStatus = ClientLifecycleStatuses.Prospect;
         var seeded = await db.ClientRiskAssessments.SingleAsync(x => x.ClientId == id);
         seeded.Status = ClientRiskAssessmentStatuses.Superseded;
         await db.SaveChangesAsync();
@@ -228,7 +230,7 @@ public sealed class ClientOnboardingServiceTests(KcasWebApplicationFactory facto
             Factors = [new(response.FactorId, response.SelectedOptionId ?? response.Options.First().Id, null, "Actual synthetic evidence supports this factor.")]
         }, "Codex test", "Confirm supported factor");
         await risk.FinaliseAsync(draftId, "Codex test", "Finalise prospect");
-        Assert.Equal(ClientLifecycleStatuses.Unreviewed, (await db.Clients.AsNoTracking().SingleAsync(x => x.Id == id)).LifecycleStatus);
+        Assert.Equal(ClientLifecycleStatuses.Prospect, (await db.Clients.AsNoTracking().SingleAsync(x => x.Id == id)).LifecycleStatus);
         Assert.Empty(await db.ClientInvestmentAccounts.Where(x => x.ClientId == id).ToListAsync());
         var assessment = await db.ClientRiskAssessments.SingleAsync(x => x.Id == draftId);
         assessment.Status = ClientRiskAssessmentStatuses.PendingKiApproval; assessment.RequiresEdd = true;

@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
 
 namespace KCAS.Admin.Data;
@@ -73,6 +74,7 @@ public sealed class FeePreparation
     public bool RequiresRebuild { get; set; }
     public string MandateReference { get; set; } = "";
     public DateOnly? MandateEffectiveFrom { get; set; }
+    public FeeMandateCoverageConfirmation? MandateConfirmation { get; set; }
     public string MethodRationale { get; set; } = "";
     public string WrapFund { get; set; } = "";
     public bool IsSouthAfricanWrap { get; set; }
@@ -113,6 +115,8 @@ public sealed class FeePreparation
     public FeeStatementHistory? StatementHistory { get; set; }
     public List<FeeOpeningTransfer> OpeningTransfers { get; set; } = [];
     public bool UseSharedPolicy { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SharedPolicyAppliedAutomatically { get; set; }
     public FeeSharedPolicy? SharedPolicy { get; set; }
     public List<FeeReviewPoint> ReviewPoints { get; set; } = [];
     public List<FeeCapitalTrace> CapitalTraces { get; set; } = [];

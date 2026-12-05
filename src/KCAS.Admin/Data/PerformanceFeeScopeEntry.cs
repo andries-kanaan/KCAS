@@ -5,6 +5,8 @@ public sealed record FeeStatementScopeEntry(string Wrap, DateOnly Date, decimal 
 
 internal static class FeeStatementScopeEntries
 {
+    internal static string ReviewKey(FeeStatementScopeEntry entry) => FormattableString.Invariant($"fee-scope-entry-{entry.Wrap}-{entry.Date:yyyyMMdd}");
+
     internal static List<FeeStatementScopeEntry> Find(FeeStatementLedger ledger, DateOnly statementFrom)
     {
         var found = new List<FeeStatementScopeEntry>();
@@ -42,4 +44,24 @@ internal static class FeeStatementScopeEntries
             .All(x => entries.Any(e => e.Wrap == x.Code)) && entries.Count > 0;
 
     private static bool Active(string code) => code is "KE1" or "KA6" or "KA9" or "KP1";
+
+    internal static bool HasEvidencedSeparateBasis(FeeStatementLedger ledger, FeeStatementScopeEntry entry, FeePreparation child)
+    {
+        if (!ledger.History.FeeScopeBeginningCovered || ledger.History.BeginningCovered || ledger.Issues.Count > 0 ||
+            ledger.History.Issues.Count > 0 || entry.SourceKeys.Length == 0 || entry.IncomingKeys.Length == 0 || entry.Amount <= 0 ||
+            child.From != entry.Date || child.Inception != entry.Date || child.OpeningValue != entry.Amount ||
+            child.OpeningBenchmark != entry.Amount || child.OpeningHighWaterMark != entry.Amount || child.OpeningTransfers.Count > 0 ||
+            child.EvidenceIssues.Count > 0 || !child.NoPriorFeeConfirmed || !child.CashFlowsComplete)
+            return false;
+
+        var sources = ledger.Rows.Where(x => entry.SourceKeys.Contains(x.Key)).ToList();
+        if (sources.Count != entry.SourceKeys.Length ||
+            sources.Any(x => string.IsNullOrWhiteSpace(x.Wrap) || x.Wrap == "CASH" || Active(x.Wrap) ||
+                x.Kind != "InternalSwitch" || x.Amount >= 0 || x.UnitBalance != 0))
+            return false;
+
+        var sourceHoldings = sources.Select(x => x.Holding).ToHashSet(StringComparer.Ordinal);
+        return !ledger.Rows.Any(x => x.Date <= entry.Date && sourceHoldings.Contains(x.Holding) &&
+            x.Kind is "Unknown" or "PerformanceFee");
+    }
 }

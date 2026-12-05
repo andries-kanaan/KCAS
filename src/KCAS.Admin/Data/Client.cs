@@ -180,7 +180,9 @@ public static class ClientNameFormatter
 public static class ClientLifecycleStatuses
 {
     public const string Unreviewed = "Unreviewed";
+    public const string Prospect = "Prospect";
     public const string Current = "Current";
+    public const string Inactive = "Inactive";
     public const string Closed = "Closed";
     public const string Deceased = "Deceased";
     public const string Duplicate = "Duplicate";
@@ -189,12 +191,16 @@ public static class ClientLifecycleStatuses
     public static readonly IReadOnlySet<string> All = new HashSet<string>(StringComparer.Ordinal)
     {
         Unreviewed,
+        Prospect,
         Current,
+        Inactive,
         Closed,
         Deceased,
         Duplicate,
         Historical
     };
+
+    public static bool IsContinuingRelationship(string status) => status is Current or Inactive;
 }
 
 public static class LegacyReconciliationStatuses

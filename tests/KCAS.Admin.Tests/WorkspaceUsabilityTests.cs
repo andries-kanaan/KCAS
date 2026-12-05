@@ -74,6 +74,23 @@ public sealed class WorkspaceUsabilityTests(KcasWebApplicationFactory factory)
                 Assert.Contains("of 1 clients", reviews);
                 Assert.Contains("Review status", reviews);
                 Assert.Contains($"/clients/{record.Id}/compliance-review?returnTo=", reviews);
+                Assert.Equal(role == KcasRoles.Administrator, reviews.Contains("Download population snapshot"));
+                using (var snapshot = await client.GetAsync("/clients/operational-review/population.zip"))
+                {
+                    if (role == KcasRoles.Administrator)
+                    {
+                        Assert.Equal(HttpStatusCode.OK, snapshot.StatusCode);
+                        Assert.Equal("application/zip", snapshot.Content.Headers.ContentType?.MediaType);
+                        Assert.True(snapshot.Headers.CacheControl?.NoStore);
+                        using var archive = new System.IO.Compression.ZipArchive(await snapshot.Content.ReadAsStreamAsync());
+                        using var register = new StreamReader(archive.GetEntry("02-client-reference-register-restricted.csv")!.Open());
+                        Assert.Contains($"\"{record.Id}\",\"{record.KanaanId}\",\"Trust\"", await register.ReadToEndAsync());
+                    }
+                    else
+                    {
+                        Assert.Contains(snapshot.StatusCode, new[] { HttpStatusCode.Redirect, HttpStatusCode.Forbidden });
+                    }
+                }
                 var empty = await client.GetStringAsync($"/clients/operational-review?q={record.KanaanId}&review=completed");
                 Assert.Contains("No clients found", empty);
                 var overview = await client.GetStringAsync($"/clients/{record.Id}?returnTo={Uri.EscapeDataString($"/clients?q={record.KanaanId}&page=1")}");

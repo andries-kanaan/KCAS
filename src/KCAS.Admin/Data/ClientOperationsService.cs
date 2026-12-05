@@ -41,7 +41,7 @@ public sealed class ClientOperationsService(ApplicationDbContext db, ClientCodeG
         var isNewClient = model.Id is null;
         if (model.Id is null)
         {
-            client = new Client { RequiresClientAcceptance = true };
+            client = new Client { RequiresClientAcceptance = true, LifecycleStatus = ClientLifecycleStatuses.Prospect };
             db.Clients.Add(client);
         }
         else
@@ -63,7 +63,7 @@ public sealed class ClientOperationsService(ApplicationDbContext db, ClientCodeG
         client.ClientCategoryReason = "Category selected on the client edit page.";
         client.ClientCategoryUpdatedAtUtc = DateTime.UtcNow;
         client.ClientCategoryUpdatedBy = Normalize(model.UpdatedBy);
-        client.IsActive = model.IsActive;
+        client.IsActive = !isNewClient && model.IsActive;
         if (canManageComplianceVisibility)
         {
             client.ExcludeFromComplianceLists = model.ExcludeFromComplianceLists;

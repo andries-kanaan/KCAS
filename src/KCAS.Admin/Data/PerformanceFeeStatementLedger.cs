@@ -110,11 +110,11 @@ public sealed class FeeStatementLedger
         input.EvidenceIssues.AddRange(History.Issues.Where(x => checkpoint is null || !x.StartsWith("Earlier AIMS/Glacier", StringComparison.Ordinal)));
         foreach (var entry in checkpoint is null && scopeBeginning ? History.FeeScopeEntries.Where(x => x.SourceKeys.Length > 0) : [])
         {
-            var key = "fee-scope-entry-" + entry.Wrap + "-" + entry.Date.ToString("yyyyMMdd");
+            var key = FeeStatementScopeEntries.ReviewKey(entry);
             var detail = $"{entry.Wrap} first allocation {entry.Date:yyyy-MM-dd}, {entry.Amount:N2}, starts from verified zero wrap units and is balanced to a fully exited holding outside the supported SA-wrap scope. Confirm the applicable mandate and the separate fund fee-period basis before claiming; no prior fund's fee/HWM is assumed settled or cancelled. {entry.Reference}";
             var point = input.ReviewPoints.SingleOrDefault(x => x.Key == key);
             if (point is null) input.ReviewPoints.Add(new() { Key = key, Detail = detail });
-            else if (point.Detail != detail) { point.Detail = detail; point.ResolvedBy = null; point.ResolvedAtUtc = null; point.ResolutionReference = ""; }
+            else if (point.Detail != detail) { point.Detail = detail; point.ClearResolution(); }
         }
         var paired = new HashSet<(DateOnly Date, string Wrap)>();
         foreach (var dateGroup in Rows.Where(x => x.Kind == "InternalSwitch" && x.Date > input.From && x.Date <= input.To).GroupBy(x => x.Date))
@@ -134,6 +134,7 @@ public sealed class FeeStatementLedger
             var child = existing.Wraps.SingleOrDefault(x => x.Code == wrap.Code)?.Input;
             var existingWrap = child;
             child = FeeJson.Read<FeePreparation>(FeeJson.Write(child ?? existing));
+            if (existingWrap is null) child.MandateConfirmation = null;
             if (wrap.Code == "KP1" && existingWrap is null && !(active.Count == 1 && existing.FeePercent == 0))
             { child.FeePercent = null; child.ZeroRateConfirmed = false; child.MethodMatchesMandate = false; }
             child.Wraps.Clear(); child.Transfers.Clear(); child.Movements.Clear(); child.EvidenceIssues = [.. wrap.Issues];

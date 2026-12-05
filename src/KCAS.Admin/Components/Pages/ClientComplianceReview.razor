@@ -189,6 +189,7 @@ else
         else
         {
             <p class="mb-0"><span class="badge text-bg-success">Classified</span> @Display(model.LifecycleReason)</p>
+            <a class="btn btn-outline-secondary btn-sm mt-2" href="@($"/clients/{ClientId}/verification")">View or update lifecycle</a>
         }
         @if (model.LinkedClients.Count > 0)
         {
