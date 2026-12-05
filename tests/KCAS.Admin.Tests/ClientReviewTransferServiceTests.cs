@@ -97,6 +97,7 @@ public sealed class ClientReviewTransferServiceTests(KcasWebApplicationFactory f
         var legacyId = await NextLegacyClientIdAsync(db);
         var familyId = $"PARTIAL-{Guid.NewGuid():N}"[..24];
         var sourceFolder = $@"C:\Download\_kanaan\ClientsKanaan\MISSING-{Guid.NewGuid():N}";
+        var reviewedAtUtc = DateTime.UtcNow;
         var clients = new[]
         {
             new Client
@@ -109,7 +110,7 @@ public sealed class ClientReviewTransferServiceTests(KcasWebApplicationFactory f
                 ClientCategory = ClientCategories.NaturalPerson,
                 LifecycleStatus = ClientLifecycleStatuses.Historical,
                 LifecycleReason = "Recorded historical relationship.",
-                LifecycleReviewedAtUtc = DateTime.UtcNow,
+                LifecycleReviewedAtUtc = reviewedAtUtc,
                 LifecycleReviewedBy = "reviewer@example.test",
                 UpdatedAtUtc = DateTime.UtcNow
             },
@@ -123,7 +124,7 @@ public sealed class ClientReviewTransferServiceTests(KcasWebApplicationFactory f
                 ClientCategory = ClientCategories.NaturalPerson,
                 LifecycleStatus = ClientLifecycleStatuses.Current,
                 LifecycleReason = "Recorded current relationship.",
-                LifecycleReviewedAtUtc = DateTime.UtcNow,
+                LifecycleReviewedAtUtc = reviewedAtUtc,
                 LifecycleReviewedBy = "reviewer@example.test",
                 UpdatedAtUtc = DateTime.UtcNow
             }
@@ -167,7 +168,7 @@ public sealed class ClientReviewTransferServiceTests(KcasWebApplicationFactory f
         Assert.All(family.Members.Where(item => item.ClientId == clients[0].Id ||
             item.ClientId == clients[1].Id), item => Assert.True(item.HasPartialWork));
         var groups = await service.LoadBatchCandidatesAsync(
-            DateOnly.FromDateTime(DateTime.Today), includePartial: true);
+            DateOnly.FromDateTime(reviewedAtUtc), includePartial: true);
         Assert.True(groups.Any(item => item.KanaanId == familyId),
             $"Partial family was absent. Groups: {string.Join(", ", groups.Select(item => item.KanaanId ?? item.Label))}");
         var partialGroup = Assert.Single(groups, item => item.KanaanId == familyId);

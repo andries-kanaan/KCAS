@@ -190,14 +190,18 @@ else if (workspace is not null)
                 @foreach (var point in FeeJson.Read<FeePreparation>(item.Profile.PreparationJson).ReviewPoints)
                 {
                     <section class="border-top py-3"><h3>@item.Number · Fee disclosure review</h3><p>@point.Detail</p>
-                    @if (point.Resolved) { <p>Resolved by @point.ResolvedBy · @point.ResolvedAtUtc?.ToLocalTime().ToString("yyyy-MM-dd HH:mm"): @point.ResolutionReference</p> }
-                    else if (canApprove)
+                    @if (point.Resolved)
                     {
-                        var key = $"{item.Profile.Id}:{point.Key}";
-                        <label class="d-block mb-2">Actual reconciliation evidence and conclusion<textarea class="form-control" rows="3" maxlength="4000" value="@resolutions.GetValueOrDefault(key)" @onchange="e => resolutions[key] = e.Value?.ToString() ?? string.Empty"></textarea></label>
-                        <button class="btn btn-outline-primary" type="button" disabled="@(!ready || busy || uploads.Count > 0 || string.IsNullOrWhiteSpace(resolutions.GetValueOrDefault(key)))" @onclick="() => ResolvePoint(item.Profile.Id, point.Key, key)">Record KI reconciliation</button>
+                        <p>Resolved by @point.ResolvedBy · @point.ResolvedAtUtc?.ToLocalTime().ToString("yyyy-MM-dd HH:mm")</p>
+                        @if (!string.IsNullOrWhiteSpace(point.ResolutionReference)) { <p>@point.ResolutionReference</p> }
                     }
-                    else { <p>Awaiting an authorised KI's evidenced reconciliation.</p> }
+                    else if (canReviewChecks && claim?.Status == FeeClaimStages.Draft && !item.RequiresStatementRebuild)
+                    {
+                        <FeeReviewConfirmation @key="(item.Profile.Id, point.Key)" Confirmation="I confirm this review point has been checked and resolved."
+                                               Label="Record reconciliation" Disabled="@(!ready || busy || uploads.Count > 0)"
+                                               OnConfirm="reference => ResolvePoint(item.Profile.Id, point.Key, reference)" />
+                    }
+                    else if (!canReviewChecks) { <p>Awaiting confirmation by an authorised KI or Compliance Officer.</p> }
                     </section>
                 }
             }
@@ -215,7 +219,7 @@ else if (workspace is not null)
     private FeeClientWorkspace? workspace;
     private string savedVersion = "", transferReason = "", approvalReason = "";
     private string? error, message, handoff, copyMessage;
-    private bool ready, busy, canPrepare, canManage, canApprove, manualSelection, showPreparation;
+    private bool ready, busy, canPrepare, canManage, canApprove, canReviewChecks, manualSelection, showPreparation;
     private System.Security.Claims.ClaimsPrincipal principal = new();
     private readonly HashSet<int> selected = [];
     private readonly HashSet<string> transfers = [];
@@ -223,7 +227,6 @@ else if (workspace is not null)
     private string coverageReference = "";
     private FeeSharedPolicy? sharedPolicy;
     private string policyReason = "";
-    private readonly Dictionary<string, string> resolutions = [];
     private readonly HashSet<int> coverageAccounts = [];
     private List<FeeStatementUpload> uploads = [];
     private ElementReference handoffElement;
@@ -245,7 +248,7 @@ else if (workspace is not null)
     protected override void OnAfterRender(bool firstRender) { if (firstRender) { ready = true; StateHasChanged(); } }
     protected override async Task OnParametersSetAsync()
     {
-        try { principal = (await AuthenticationStateProvider.GetAuthenticationStateAsync()).User; canManage = principal.HasClaim(KcasClaimTypes.Permission, KcasPermissions.InvestmentsManage); canPrepare = canManage || principal.HasClaim(KcasClaimTypes.Permission, KcasPermissions.ComplianceManage); canApprove = await Fees.CanApproveAsync(principal); await Reload(true); }
+        try { principal = (await AuthenticationStateProvider.GetAuthenticationStateAsync()).User; canManage = principal.HasClaim(KcasClaimTypes.Permission, KcasPermissions.InvestmentsManage); canPrepare = canManage || principal.HasClaim(KcasClaimTypes.Permission, KcasPermissions.ComplianceManage); canApprove = await Fees.CanApproveAsync(principal); canReviewChecks = await Fees.CanReviewFeeChecksAsync(principal); await Reload(true); }
         catch (Exception ex) { error = ex.Message; }
     }
     private async Task Reload(bool reset = false)
@@ -305,10 +308,10 @@ else if (workspace is not null)
         catch (Exception ex) { error = ex.Message; }
         finally { busy = false; }
     }
-    private async Task ResolvePoint(int profileId, string pointKey, string formKey)
+    private async Task ResolvePoint(int profileId, string pointKey, string reference)
     {
         busy = true; error = null;
-        try { var profile = workspace!.Accounts.Single(x => x.Profile?.Id == profileId).Profile!; await Fees.ResolveFeeReviewPointAsync(profileId, profile.Version, pointKey, resolutions[formKey], principal); await Reload(); resolutions.Remove(formKey); message = "KI reconciliation recorded. Refresh connected calculations before claim approval."; }
+        try { var profile = workspace!.Accounts.Single(x => x.Profile?.Id == profileId).Profile!; await Fees.ResolveFeeReviewPointAsync(profileId, profile.Version, pointKey, true, reference, principal); await Reload(); message = "Fee reconciliation recorded."; }
         catch (Exception ex) { error = ex.Message; }
         finally { busy = false; }
     }

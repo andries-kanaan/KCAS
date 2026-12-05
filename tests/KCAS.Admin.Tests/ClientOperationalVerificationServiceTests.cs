@@ -58,6 +58,42 @@ public sealed class ClientOperationalVerificationServiceTests(KcasWebApplication
     }
 
     [Fact]
+    public async Task Inactive_stays_a_relationship_and_closure_retains_actual_date_and_reference()
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var service = scope.ServiceProvider.GetRequiredService<ClientOperationalVerificationService>();
+        var client = NewClient($"Lifecycle evidence {Guid.NewGuid():N}");
+        db.Clients.Add(client);
+        await db.SaveChangesAsync();
+        const string reviewer = "reviewer@example.test";
+        try
+        {
+            await service.ClassifyLifecycleAsync(client.Id,
+                new(ClientLifecycleStatuses.Inactive, null, "Mandate confirmed; client is not currently investing."), reviewer);
+            Assert.True((await service.LoadClientAsync(client.Id)).Client.IsActive);
+            Assert.Contains(await service.LoadPortfolioAsync(ClientLifecycleStatuses.Inactive), r => r.ClientId == client.Id);
+            await Assert.ThrowsAsync<ValidationException>(() => service.ClassifyLifecycleAsync(client.Id,
+                new(ClientLifecycleStatuses.Closed, null, "No funds"), reviewer));
+            var end = new DateOnly(2026, 9, 5);
+            await service.ClassifyLifecycleAsync(client.Id,
+                new(ClientLifecycleStatuses.Closed, null, "Mandate formally ended.", end, "Administrator confirmation"), reviewer);
+            var closed = await service.LoadClientAsync(client.Id);
+            Assert.False(closed.Client.IsActive);
+            Assert.Equal(new ClientRelationshipEnd(end, "Administrator confirmation"), closed.RelationshipEnd);
+            await service.ClassifyLifecycleAsync(client.Id, new(ClientLifecycleStatuses.Current, null, "Returning with a new service request."), reviewer);
+            var returned = await service.LoadClientAsync(client.Id);
+            Assert.True(returned.Client.RequiresClientAcceptance);
+            Assert.Null(returned.RelationshipEnd);
+        }
+        finally
+        {
+            await db.ComplianceAuditEvents.Where(e => e.EntityType == nameof(Client) && e.EntityId == client.Id).ExecuteDeleteAsync();
+            await db.Clients.Where(c => c.Id == client.Id).ExecuteDeleteAsync();
+        }
+    }
+
+    [Fact]
     public async Task Replacement_remains_pending_until_human_accepts_and_then_applies()
     {
         using var scope = factory.Services.CreateScope();
@@ -170,6 +206,7 @@ public sealed class ClientOperationalVerificationServiceTests(KcasWebApplication
         client.LifecycleStatus = ClientLifecycleStatuses.Current;
         db.Clients.Add(client);
         await db.SaveChangesAsync();
+        var nextValuationId = Math.Min(0, await db.ClientFundValuations.MinAsync(item => (int?)item.LegacyFundId) ?? 0) - 1;
 
         db.ClientInvestmentAccounts.AddRange(
             new ClientInvestmentAccount { ClientId = client.Id, AccountNumber = "CURRENT-1" },
@@ -183,14 +220,14 @@ public sealed class ClientOperationalVerificationServiceTests(KcasWebApplication
             new ClientFundValuation
             {
                 ClientId = client.Id,
-                LegacyFundId = -1,
+                LegacyFundId = nextValuationId,
                 InvestmentUniqueNumber = "CURRENT-1",
                 AmountZar = 12_500m
             },
             new ClientFundValuation
             {
                 ClientId = client.Id,
-                LegacyFundId = -2,
+                LegacyFundId = nextValuationId - 1,
                 InvestmentUniqueNumber = "SURRENDERED-1",
                 AmountZar = 99_000m
             });

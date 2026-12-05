@@ -1,4 +1,6 @@
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using KCAS.Admin.Security;
 using Microsoft.EntityFrameworkCore;
@@ -32,8 +34,8 @@ public sealed class UserActionService(IDbContextFactory<ApplicationDbContext> fa
         var ki = assignments.Any(x => ComplianceApprovalRules.IsKeyIndividualRole(x.RoleType) &&
             !string.IsNullOrWhiteSpace(user.Email) && string.Equals(x.Email, user.Email, StringComparison.OrdinalIgnoreCase));
         var actions = new List<UserActionItem>();
-        void Add(string key, string subject, string action, string url, DateOnly? due = null)
-            => actions.Add(new(key, subject, action, url, due));
+        void Add(string key, string subject, string action, string url, DateOnly? due = null, string? revision = null)
+            => actions.Add(new(key, subject, action, url, due, revision));
 
         var tasks = Can(KcasPermissions.ComplianceView) || receivesReviews
             ? await db.ComplianceTasks.AsNoTracking().Include(x => x.Client)
@@ -47,7 +49,8 @@ public sealed class UserActionService(IDbContextFactory<ApplicationDbContext> fa
             var requests = await db.ClientCodexReviewRequests.AsNoTracking().Include(x => x.Client)
                 .Where(x => x.Status == "AwaitingCodex" && (admin || !x.Client.ExcludeFromComplianceLists)).ToListAsync();
             foreach (var request in requests.Where(x => Recipients(x.RecipientUserIdsJson).Contains(user.Id)))
-                Add($"codex:{request.ClientId}", request.Client.DisplayName, "Run Codex review", $"/clients/{request.ClientId}/onboarding#codex-handoff");
+                Add($"codex:{request.ClientId}", request.Client.DisplayName, "Run Codex review", $"/clients/{request.ClientId}/onboarding#codex-handoff",
+                    revision: FormattableString.Invariant($"{request.Id}:{request.MaterialHash}"));
         }
 
         if (Can(KcasPermissions.InvestmentsView) && Can(KcasPermissions.InvestmentsManage) || receivesReviews && Can(KcasPermissions.ComplianceManage))
@@ -67,17 +70,31 @@ public sealed class UserActionService(IDbContextFactory<ApplicationDbContext> fa
                 var url = $"/investments/performance-fees/{profile.Id}";
                 var subject = $"{profile.Account.Client.DisplayName} · {profile.Account.AccountNumber}";
                 if (profile.CodexRequestVersion is not null && receivesReviews && Can(KcasPermissions.ComplianceManage))
-                    Add($"pdf-codex:{profile.Id}", subject, "Run Codex fee preparation", url + "#codex-handoff", profile.NextReviewDate);
+                    Add($"pdf-codex:{profile.Id}", subject, "Run Codex fee preparation", url + "#codex-handoff", profile.NextReviewDate, profile.CodexRequestVersion);
                 else if (Can(KcasPermissions.InvestmentsManage))
                 {
-                    if (profile.NextReviewDate is null || profile.Claims.Any(c => c.Status == FeeClaimStages.Draft && !FeeJson.Read<FeeCalculationResult>(c.ResultJson).IsReady))
-                        Add($"pdf-evidence:{profile.Id}", subject, "Resolve fee evidence gaps", url, profile.NextReviewDate);
-                    if (profile.NextReviewDate <= today.AddDays(30))
-                        Add($"pdf-anniversary:{profile.Id}", subject, "Review anniversary PDF calculation", url, profile.NextReviewDate);
+                    if (profile.CodexRequestVersion is null)
+                    {
+                        var draft = profile.Claims.SingleOrDefault(c => c.Status == FeeClaimStages.Draft);
+                        if (draft is not null)
+                        {
+                            var result = FeeJson.Read<FeeCalculationResult>(draft.ResultJson);
+                            if (!result.IsReady)
+                                Add($"pdf-evidence:{profile.Id}", subject, "Resolve fee evidence gaps", url, profile.NextReviewDate);
+                            else if (ki)
+                                Add($"pdf-approve:{draft.Id}", subject, result.Total == 0 ? "Approve zero-fee review" : "Approve performance fee calculation", url + "#fee-approval");
+                        }
+                        else if ((profile.Account.SurrenderDate is null || profile.Account.SurrenderDate > today) &&
+                            !profile.Claims.Any(c => c.Status is FeeClaimStages.Approved or FeeClaimStages.Submitted or FeeClaimStages.Accepted))
+                        {
+                            if (profile.NextReviewDate is null)
+                                Add($"pdf-evidence:{profile.Id}", subject, "Resolve fee evidence gaps", url);
+                            else if (profile.NextReviewDate <= today.AddDays(30))
+                                Add($"pdf-anniversary:{profile.Id}", subject, "Review anniversary PDF calculation", url, profile.NextReviewDate);
+                        }
+                    }
                     foreach (var claim in profile.Claims)
                     {
-                        if (claim.Status == FeeClaimStages.Draft && ki && FeeJson.Read<FeeCalculationResult>(claim.ResultJson).IsReady)
-                            Add($"pdf-approve:{claim.Id}", subject, "Approve performance fee calculation", url);
                         if (claim.Status is FeeClaimStages.Approved or FeeClaimStages.Submitted or FeeClaimStages.Accepted or FeeClaimStages.Deducted)
                             Add($"pdf-action:{claim.Id}", subject, claim.Status switch { FeeClaimStages.Approved => "Submit approved fee claim", FeeClaimStages.Submitted => "Follow up administrator acceptance", FeeClaimStages.Accepted => "Confirm actual fee deduction", _ => "Reconcile performance fee payment" }, url);
                     }
@@ -99,7 +116,8 @@ public sealed class UserActionService(IDbContextFactory<ApplicationDbContext> fa
                     x.LinkedEntityType == nameof(ClientAdviceCase) && x.LinkedEntityId == item.Id && x.ClientId == item.ClientId && x.Status == ComplianceWorkStatuses.Open);
                 if (preparation is not null && receivesReviews)
                     Add($"advice-preparation:{item.Id}", item.Client.DisplayName, "Run Codex advice preparation",
-                        $"/clients/{item.ClientId}/advice/{item.Id}/preparation#codex-handoff", preparation.DueDate);
+                        $"/clients/{item.ClientId}/advice/{item.Id}/preparation#codex-handoff", preparation.DueDate,
+                        FormattableString.Invariant($"{preparation.Id}:{preparation.UpdatedAtUtc:O}"));
                 if (item.Status == ClientAdviceStatuses.ReadyForReview && Can(KcasPermissions.AdviceReview) &&
                     !IsMe(item.PreparedBy) && !recorded.Any(x => x.EntityId == item.Id && IsMe(x.UserName)))
                     Add($"advice-review:{item.Id}", item.Client.DisplayName, "Review advice", $"/clients/{item.ClientId}/advice/{item.Id}#independent-review");
@@ -128,7 +146,8 @@ public sealed class UserActionService(IDbContextFactory<ApplicationDbContext> fa
                 var model = await ClientOnboardingService.BuildAsync(db, clientId, tracked: false, ensureDefaultRequirements: false);
                 if (model.Status == "Ready for KI decision" &&
                     (model.Request is null || model.Request.Status == "ResultsRecorded" && model.Request.CompletedContentHash == model.ContentHash))
-                    Add($"acceptance:{clientId}", model.Client.DisplayName, "Decide client acceptance", $"/clients/{clientId}/onboarding#ki-decision");
+                    Add($"acceptance:{clientId}", model.Client.DisplayName, "Decide client acceptance", $"/clients/{clientId}/onboarding#ki-decision",
+                        revision: model.ContentHash);
             }
         }
 
@@ -191,7 +210,8 @@ public sealed class UserActionService(IDbContextFactory<ApplicationDbContext> fa
                     ComplianceTaskTypes.Complaint => "Action complaint",
                     _ => "Complete compliance work"
                 };
-                Add($"task:{task.Id}", task.Client?.DisplayName ?? task.Title, action, url, task.DueDate);
+                Add($"task:{task.Id}", task.Client?.DisplayName ?? task.Title, action, url, task.DueDate,
+                    FormattableString.Invariant($"{task.Status}:{task.UpdatedAtUtc:O}"));
             }
         }
 
@@ -201,7 +221,7 @@ public sealed class UserActionService(IDbContextFactory<ApplicationDbContext> fa
             var employees = await db.EmployeeProfiles.AsNoTracking().ToDictionaryAsync(x => x.Id, x => x.DisplayName);
             foreach (var task in employeeTasks.Where(x => Recipients(x.RecipientUserIdsJson).Contains(user.Id)))
                 Add($"employee:{task.EmployeeProfileId}", employees[task.EmployeeProfileId], "Review employee compliance",
-                    $"/compliance/employees/{task.EmployeeProfileId}", task.DueDate);
+                    $"/compliance/employees/{task.EmployeeProfileId}", task.DueDate, task.Id.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
 
         return actions.DistinctBy(x => x.Key).OrderByDescending(x => x.DueDate < today)
@@ -211,4 +231,9 @@ public sealed class UserActionService(IDbContextFactory<ApplicationDbContext> fa
     private static string[] Recipients(string json) => JsonSerializer.Deserialize<string[]>(json) ?? [];
 }
 
-public sealed record UserActionItem(string Key, string Subject, string Action, string Url, DateOnly? DueDate = null);
+public sealed record UserActionItem(string Key, string Subject, string Action, string Url, DateOnly? DueDate = null, string? Revision = null)
+{
+    public string DismissalToken => Fingerprint(JsonSerializer.Serialize(new { Key, Action, DueDate, Revision }));
+
+    internal static string Fingerprint(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+}

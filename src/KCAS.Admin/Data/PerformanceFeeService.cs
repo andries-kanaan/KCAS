@@ -145,12 +145,21 @@ public sealed partial class PerformanceFeeService(IDbContextFactory<ApplicationD
         CheckPending(row);
         if (codex && (row.CodexRequestVersion != version || !await ComplianceWorkflowAccess.ReceivesReviewsAsync(db, actor.Id)))
             throw new UnauthorizedAccessException("A current scoped handoff and authorised Compliance reviewer are required to save Codex results.");
+        var saved = FeeJson.Read<FeePreparation>(row.PreparationJson);
+        if (input.MandateConfirmation is not null && input.MandateConfirmation != saved.MandateConfirmation ||
+            input.Wraps.Any(w => w.Input.MandateConfirmation is not null &&
+                w.Input.MandateConfirmation != saved.Wraps.FirstOrDefault(old => old.Code == w.Code)?.Input.MandateConfirmation))
+            throw new ValidationException("Use the authorised mandate confirmation action to record a coverage override.");
+        if (FeeJson.Write(input.ReviewPoints) != FeeJson.Write(saved.ReviewPoints))
+            throw new ValidationException("Retain recorded disclosure review items; use the authorised reconciliation action to resolve them.");
         if (input.MandateAccountIds.Count > 200 || input.MandateAccountIds.Distinct().Count() != input.MandateAccountIds.Count ||
             await db.ClientInvestmentAccounts.CountAsync(x => x.ClientId == row.Account.ClientId && input.MandateAccountIds.Contains(x.Id)) != input.MandateAccountIds.Count)
             throw new ValidationException("Mandate coverage must refer only to this client's exact accounts.");
         if ((input.Wraps.Count > 0 ? input.Wraps.Select(x => x.Input) : new[] { input }).Any(x => x.UsePublishedCpi)) ApplyBenchmarks(input, await CpiObservations(db));
         ApplySharedPolicy(input, await SharedPolicy(db));
-        var claim = SavePreparation(row, input, summary, actor, codex ? "Codex" : "Manual");
+        // Numerical edits need a fresh comparison with the preserved statement before retaining automatic scope-entry clearance.
+        foreach (var point in input.ReviewPoints.Where(x => x.AutomaticSourceFingerprint is not null)) point.ClearResolution();
+        var claim = SavePreparation(row, input, summary, actor, codex ? "Codex" : "Manual", reviewPointChange: true);
         await db.SaveChangesAsync();
         return claim.Id;
     }

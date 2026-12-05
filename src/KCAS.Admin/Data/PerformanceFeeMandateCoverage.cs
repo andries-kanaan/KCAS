@@ -53,7 +53,8 @@ public sealed partial class PerformanceFeeService
             child.FeePercent = terms.FeePercent; child.HurdleSpreadPercent = terms.HurdleSpreadPercent;
             child.VatPercent = terms.VatPercent; child.VatReference = terms.VatReference;
             child.Method = terms.Method; child.MethodMatchesMandate = terms.MethodMatchesMandate; child.MethodRationale = terms.MethodRationale;
-            child.UseSharedPolicy = terms.UseSharedPolicy; child.SharedPolicy = terms.SharedPolicy is null ? null : FeeJson.Read<FeeSharedPolicy>(FeeJson.Write(terms.SharedPolicy));
+            child.UseSharedPolicy = terms.UseSharedPolicy; child.SharedPolicyAppliedAutomatically = terms.SharedPolicyAppliedAutomatically;
+            child.SharedPolicy = terms.SharedPolicy is null ? null : FeeJson.Read<FeeSharedPolicy>(FeeJson.Write(terms.SharedPolicy));
             child.ZeroRateConfirmed = terms.ZeroRateConfirmed; child.UsePublishedCpi = terms.UsePublishedCpi;
             child.MandateSourceAccountId = source.Root.MandateSourceAccountId;
             child.MandateTermsSnapshot = TermsHash(terms);

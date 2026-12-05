@@ -1,14 +1,16 @@
 @implements IAsyncDisposable
+@using System.Security.Claims
 @using KCAS.Admin.Data
 @inject UserActionService Actions
 @inject AuthenticationStateProvider Authentication
 @inject NavigationManager Navigation
 @inject ILogger<ActionBell> Logger
+@inject IJSRuntime JS
 
 <details class="action-bell workspace-action-menu">
     <summary title="@Label" aria-label="@Label" @onclick="RefreshAsync">
         <img src="/images/bell.svg" alt="" width="22" height="22" />
-        <span class="action-bell-count" aria-hidden="true">@(error ? "!" : loaded ? items.Count.ToString() : "...")</span>
+        <span class="action-bell-count" aria-hidden="true">@(error ? "!" : loaded ? VisibleCount.ToString() : "...")</span>
     </summary>
     <div class="action-bell-list workspace-action-list" aria-label="Outstanding actions" aria-busy="@(loading ? "true" : "false")">
         @if (error)
@@ -20,15 +22,28 @@
         {
             <p role="status">Loading actions...</p>
         }
-        else if (items.Count == 0)
-        {
-            <p role="status">No outstanding actions.</p>
-        }
         else
         {
-            @foreach (var item in items)
+            @if (notice is not null) { <p role="status">@notice</p> }
+            @if (VisibleCount == 0) { <p role="status">No visible notifications.</p> }
+            @foreach (var item in items.Where(item => showDismissed || !IsDismissed(item)))
             {
-                <a href="@item.Url" title="@($"{item.Subject}: {item.Action}")" @key="item.Key"><strong>@item.Subject</strong><span>@item.Action</span></a>
+                var hidden = IsDismissed(item);
+                var label = hidden ? "Restore notification" : "Dismiss notification";
+                <div class="bell-action-row" @key="item.Key">
+                    <a href="@item.Url" title="@($"{item.Subject}: {item.Action}")"><strong>@item.Subject</strong><span>@item.Action</span></a>
+                    <button type="button" data-keep-menu-open aria-label="@($"{label}: {item.Subject}")" title="@label"
+                            disabled="@(saving || accountKey is null)" @onclick="() => SetDismissedAsync(item, !hidden)">
+                        <span class="bell-action-icon" aria-hidden="true">@if (hidden) { <text>&#8634;</text> } else { <text>&times;</text> }</span>
+                    </button>
+                </div>
+            }
+            @if (DismissedCount > 0)
+            {
+                <button type="button" data-keep-menu-open aria-expanded="@showDismissed.ToString().ToLowerInvariant()"
+                        @onclick="() => showDismissed = !showDismissed">
+                    @(showDismissed ? "Hide dismissed" : $"Show dismissed ({DismissedCount})")
+                </button>
             }
         }
     </div>
@@ -36,10 +51,17 @@
 
 @code {
     private IReadOnlyList<UserActionItem> items = [];
+    private HashSet<string> dismissed = new(StringComparer.Ordinal);
+    private string? accountKey;
+    private string? notice;
+    private bool showDismissed, saving;
     private readonly CancellationTokenSource stopping = new();
     private Task? refreshLoop;
     private bool loaded, loading, error, disposed;
-    private string Label => error ? "Outstanding actions unavailable" : !loaded ? "Loading outstanding actions" : $"{items.Count} outstanding actions";
+    private bool IsDismissed(UserActionItem item) => dismissed.Contains(item.DismissalToken);
+    private int DismissedCount => items.Count(IsDismissed);
+    private int VisibleCount => items.Count - DismissedCount;
+    private string Label => error ? "Outstanding actions unavailable" : !loaded ? "Loading outstanding actions" : $"{VisibleCount} visible notifications";
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
@@ -52,11 +74,18 @@
 
     private async Task RefreshAsync()
     {
-        if (loading || disposed) return;
+        if (loading || saving || disposed) return;
         loading = true;
         try
         {
-            items = await Actions.LoadAsync((await Authentication.GetAuthenticationStateAsync()).User);
+            var principal = (await Authentication.GetAuthenticationStateAsync()).User;
+            var userId = principal.FindFirstValue(ClaimTypes.NameIdentifier);
+            var key = userId is null ? null : UserActionItem.Fingerprint(userId);
+            if (key != accountKey) { showDismissed = false; notice = null; }
+            accountKey = key;
+            dismissed = key is null ? new(StringComparer.Ordinal)
+                : new(await JS.InvokeAsync<string[]>("kcasBellDismissals.load", key), StringComparer.Ordinal);
+            items = await Actions.LoadAsync(principal);
             error = false;
             loaded = true;
         }
@@ -68,6 +97,25 @@
         }
         finally { loading = false; }
         if (!disposed) StateHasChanged();
+    }
+
+    private async Task SetDismissedAsync(UserActionItem item, bool hide)
+    {
+        if (saving || loading || disposed || accountKey is not { } key) return;
+        saving = true;
+        notice = null;
+        try
+        {
+            dismissed = new(await JS.InvokeAsync<string[]>("kcasBellDismissals.set", key, item.DismissalToken, hide),
+                StringComparer.Ordinal);
+            if (DismissedCount == 0) showDismissed = false;
+        }
+        catch (Exception ex) when (ex is JSException or OperationCanceledException)
+        {
+            notice = "The browser could not save your notification preference.";
+            Logger.LogWarning(ex, "Bell dismissal preference could not be saved.");
+        }
+        finally { saving = false; }
     }
 
     private async Task RefreshPeriodicallyAsync()

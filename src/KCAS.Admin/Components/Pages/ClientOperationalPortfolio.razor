@@ -17,6 +17,9 @@
     <div class="header-actions">
         <AuthorizeView Policy="@KcasPolicies.AdministratorOnly">
             <Authorized>
+                <a class="btn btn-outline-secondary" href="/clients/operational-review/population.zip" download>
+                    <i class="bi bi-download" aria-hidden="true"></i> Download population snapshot
+                </a>
                 <a class="btn btn-outline-primary" href="/compliance/review-transfers">Transfer completed reviews</a>
             </Authorized>
         </AuthorizeView>

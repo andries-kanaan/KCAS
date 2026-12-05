@@ -42,7 +42,7 @@ else
         <h2>1. Lifecycle classification</h2>
         <p>Use this exception page only when the unified review cannot determine lifecycle reliably.</p>
         <div class="workspace-grid">
-            <select class="form-select" @bind="lifecycleStatus" disabled="@(!canManage)">
+            <select class="form-select" aria-label="Relationship lifecycle" @bind="lifecycleStatus" disabled="@(!canManage)">
                 <option value="@ClientLifecycleStatuses.Unreviewed">Select classification</option>
                 @foreach (var status in ClientLifecycleStatuses.All.Where(value => value != ClientLifecycleStatuses.Unreviewed))
                 {
@@ -54,11 +54,26 @@ else
                 <InputNumber class="form-control" @bind-Value="duplicateOfClientId" placeholder="Canonical client database ID" disabled="@(!canManage)" />
             }
         </div>
+        @if (lifecycleStatus == ClientLifecycleStatuses.Closed)
+        {
+            <div class="workspace-grid mt-2">
+                <label>Relationship ended on <InputDate class="form-control" @bind-Value="endedOn" disabled="@(!canManage)" /></label>
+                <label>Termination evidence reference <InputText class="form-control" @bind-Value="endEvidence" maxlength="1000" disabled="@(!canManage)" /></label>
+            </div>
+        }
         <textarea class="form-control mt-2" @bind="lifecycleReason" placeholder="Reason and source used for this classification" disabled="@(!canManage)"></textarea>
         <button class="btn btn-primary mt-2" type="button" @onclick="ClassifyAsync" disabled="@(!canManage)">Save classification</button>
         @if (model.Client.LifecycleReviewedAtUtc.HasValue)
         {
             <p class="text-muted mt-2 mb-0">Last reviewed by @model.Client.LifecycleReviewedBy on @model.Client.LifecycleReviewedAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm"): @model.Client.LifecycleReason</p>
+        }
+        @if (model.RelationshipEnd is { } recordedEnd)
+        {
+            <p class="mb-0">Relationship ended on @recordedEnd.EndedOn.ToString("dd MMM yyyy"). Evidence: @recordedEnd.EndEvidence</p>
+        }
+        else if (model.Client.LifecycleStatus == ClientLifecycleStatuses.Closed)
+        {
+            <p class="text-muted mb-0">No separate termination date and evidence reference recorded.</p>
         }
     </section>
 
@@ -148,6 +163,8 @@ else
     private string lifecycleStatus = ClientLifecycleStatuses.Unreviewed;
     private int? duplicateOfClientId;
     private string? lifecycleReason;
+    private DateOnly? endedOn;
+    private string? endEvidence;
     private string fieldCode = ClientVerificationFields.KanaanId;
     private string changeType = ClientVerificationChangeTypes.ConfirmExisting;
     private string? proposedValue;
@@ -172,6 +189,8 @@ else
         lifecycleStatus = model.Client.LifecycleStatus;
         duplicateOfClientId = model.Client.DuplicateOfClientId;
         lifecycleReason = model.Client.LifecycleReason;
+        endedOn = model.RelationshipEnd?.EndedOn;
+        endEvidence = model.RelationshipEnd?.EndEvidence;
         foreach (var item in model.VerificationItems)
         {
             decisionReasons.TryAdd(item.Id, null);
@@ -179,7 +198,7 @@ else
     }
 
     private async Task ClassifyAsync() => await ExecuteAsync(async () =>
-        await VerificationService.ClassifyLifecycleAsync(ClientId, new(lifecycleStatus, duplicateOfClientId, lifecycleReason ?? ""), currentUser),
+        await VerificationService.ClassifyLifecycleAsync(ClientId, new(lifecycleStatus, duplicateOfClientId, lifecycleReason ?? "", endedOn, endEvidence), currentUser),
         "Lifecycle classification saved.");
 
     private async Task AddItemAsync() => await ExecuteAsync(async () =>

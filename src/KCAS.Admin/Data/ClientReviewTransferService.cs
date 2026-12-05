@@ -453,6 +453,7 @@ public sealed class ClientReviewTransferService(
             await db.SaveChangesAsync(cancellationToken);
         }
         var package = BuildPackage(client, assessment, user, reason, exportClientFolder);
+        package.Client.RelationshipEnd = await ClientOperationalVerificationService.LoadRelationshipEndAsync(db, client, cancellationToken);
         var braReport = await db.ClientBraRiskReports.AsNoTracking().Where(item => item.ClientId == clientId)
             .OrderByDescending(item => item.Id).FirstOrDefaultAsync(cancellationToken);
         if (braReport is not null)
@@ -839,6 +840,9 @@ public sealed class ClientReviewTransferService(
                 ?? throw new InvalidOperationException("The package client folder cannot be mapped safely to the live root.");
         }
 
+        var relationshipEnd = package.Client.LifecycleStatus == ClientLifecycleStatuses.Closed
+            ? package.Client.RelationshipEnd ?? await ClientOperationalVerificationService.LoadRelationshipEndAsync(db, client, cancellationToken)
+            : null;
         var oldClientClassification = JsonSerializer.Serialize(new
         {
             client.ClientCategory,
@@ -847,7 +851,8 @@ public sealed class ClientReviewTransferService(
             client.ClientFolder
         });
         client.ClientCategory = package.Client.ClientCategory;
-        client.RequiresClientAcceptance |= package.Client.RequiresClientAcceptance;
+        client.RequiresClientAcceptance |= package.Client.RequiresClientAcceptance ||
+            package.Client.LifecycleStatus == ClientLifecycleStatuses.Prospect;
         client.ClientCategorySource = package.Client.ClientCategorySource;
         client.ClientCategoryReason = package.Client.ClientCategoryReason;
         client.ClientCategoryUpdatedAtUtc = package.Client.ClientCategoryUpdatedAtUtc;
@@ -857,7 +862,7 @@ public sealed class ClientReviewTransferService(
         client.LifecycleReviewedAtUtc = package.Client.LifecycleReviewedAtUtc;
         client.LifecycleReviewedBy = package.Client.LifecycleReviewedBy;
         client.ClientFolder = IsPartialReview(package) ? preview.TargetClientFolder : mappedClientFolder;
-        client.IsActive = package.Client.LifecycleStatus == ClientLifecycleStatuses.Current;
+        client.IsActive = ClientLifecycleStatuses.IsContinuingRelationship(package.Client.LifecycleStatus);
         client.UpdatedAtUtc = DateTime.UtcNow;
         db.ComplianceAuditEvents.Add(new ComplianceAuditEvent
         {
@@ -871,6 +876,7 @@ public sealed class ClientReviewTransferService(
                 client.ClientCategorySource,
                 client.LifecycleStatus,
                 client.ClientFolder,
+                RelationshipEnd = relationshipEnd,
                 SourcePackageId = package.PackageId
             }),
             UserName = user,
@@ -3315,6 +3321,7 @@ public sealed class ClientReviewClientPackage
     public string? LifecycleReason { get; set; }
     public DateTime? LifecycleReviewedAtUtc { get; set; }
     public string? LifecycleReviewedBy { get; set; }
+    public ClientRelationshipEnd? RelationshipEnd { get; set; }
 }
 
 public sealed class ClientReviewEntityProfilePackage

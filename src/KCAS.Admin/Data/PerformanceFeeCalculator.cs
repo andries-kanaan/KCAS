@@ -2,6 +2,11 @@ namespace KCAS.Admin.Data;
 
 public static class PerformanceFeeCalculator
 {
+    internal const string ConventionReviewIssue = "Confirm the KCAS calculation convention is appropriate to the mandate before claiming: ACT/365 hurdle, proportional withdrawals, protected transfers and after-fee reset.";
+    internal const string SharedConventionReviewIssue = "Shared Kanaan calculation convention requires KI adoption; see Convention and VAT.";
+
+    internal static string ConventionIssue(FeePreparation input) => input.UseSharedPolicy ? SharedConventionReviewIssue : ConventionReviewIssue;
+
     public static DateOnly NextAnniversary(DateOnly inception, DateOnly after)
     {
         var year = Math.Max(inception.Year + 1, after.Year);
@@ -34,7 +39,7 @@ public static class PerformanceFeeCalculator
         if (!input.ZeroRateConfirmed || string.IsNullOrWhiteSpace(input.MandateReference) || string.IsNullOrWhiteSpace(input.ScopeRationale) ||
             !input.IsSouthAfricanWrap || string.IsNullOrWhiteSpace(input.WrapFund) || string.IsNullOrWhiteSpace(input.Administrator))
             result.Issues.Add("Verify and link the signed 0% PDF mandate for this exact SA wrap and fee scope; zero balance or missing terms is not a 0% mandate.");
-        if (input.From is not { } from || input.To is not { } to || to <= from || to > today || input.MandateEffectiveFrom is not { } effective || effective > from || input.Inception is null || from < input.Inception)
+        if (input.From is not { } from || input.To is not { } to || to <= from || to > today || !FeeMandateCoverageConfirmation.Covers(input) || input.Inception is null || from < input.Inception)
             result.Issues.Add("Verify the zero-rate mandate covers the actual review period and original inception.");
         if (input.ClosingValue is null or < 0 || string.IsNullOrWhiteSpace(input.ClosingReference))
             result.Issues.Add("Record the actual closing statement value and reference for the zero-rate review.");
@@ -50,16 +55,14 @@ public static class PerformanceFeeCalculator
         result.Issues.AddRange(input.ReviewIssues);
         void Need(bool condition, string message, bool calculation = true) { if (!condition) { result.Issues.Add(message); if (calculation) result.CalculationIssues.Add(message); } }
         Need(input.Method == FeePreparation.SupportedMethod, "Select a supported calculation method before performing arithmetic.");
-        Need(input.MethodMatchesMandate,
-            input.UseSharedPolicy ? "Shared Kanaan calculation convention requires KI adoption; see Convention and VAT." :
-            "Confirm the KCAS calculation convention is appropriate to the mandate before claiming: ACT/365 hurdle, proportional withdrawals, protected transfers and after-fee reset.", false);
+        Need(input.MethodMatchesMandate, ConventionIssue(input), false);
         Need(!string.IsNullOrWhiteSpace(input.MandateReference) && !string.IsNullOrWhiteSpace(input.MethodRationale), "Record the signed mandate and the calculation-method rationale.", false);
         Need(!string.IsNullOrWhiteSpace(input.WrapFund) && !string.IsNullOrWhiteSpace(input.Administrator) && !string.IsNullOrWhiteSpace(input.ScopeRationale), "Identify the SA wrap, administrator and exclusive fee scope (no duplicated holdings or internal switches).", false);
         Need(input.IsSouthAfricanWrap, "Confirm this is a South African client wrap mandate, not a fund-level offshore performance fee.");
         Need(input.Inception is { } inception && inception.Year >= 1900 && inception <= today, "Verify the original first-investment date.");
         Need(input.From is { } from && input.To is { } to && from >= input.Inception && to > from && to <= today, "Use an actual closing valuation date after the opening checkpoint, not a future date.");
         Need(input.Inception is { Year: < 9999 } first && input.To >= first.AddYears(1), "The first fee calculation is due only after the first investment anniversary.", false);
-        Need(input.MandateEffectiveFrom is { } effective && effective <= input.From, "Verify that the mandate covers the entire fee period; split periods if terms changed.", false);
+        Need(FeeMandateCoverageConfirmation.Covers(input), "Verify that the mandate covers the entire fee period; split periods if terms changed.", false);
         Need(input.OpeningValue >= 0 && input.OpeningBenchmark >= 0 && input.OpeningHighWaterMark >= 0 && !string.IsNullOrWhiteSpace(input.OpeningReference), "Record the evidenced opening value, benchmark, high-water mark and checkpoint source.");
         Need(input.ClosingValue >= 0 && !string.IsNullOrWhiteSpace(input.ClosingReference), "Record the actual closing value before this PDF and its dated statement reference.");
         Need(input.FeePercent is >= 0 and <= 100 && input.HurdleSpreadPercent is >= 0 and <= 100, "Confirm the mandate fee and hurdle spread percentages.");

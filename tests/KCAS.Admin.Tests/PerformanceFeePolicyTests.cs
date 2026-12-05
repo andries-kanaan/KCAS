@@ -39,7 +39,7 @@ public sealed class PerformanceFeePolicyTests(KcasWebApplicationFactory factory)
         Assert.False(PerformanceFeeCalculator.Calculate(zero, PerformanceFeeCalculatorTests.Start.AddYears(5)).IsReady);
         input.ReviewPoints[0].ResolvedBy = "Synthetic KI";
         Assert.False(PerformanceFeeCalculator.Calculate(input, PerformanceFeeCalculatorTests.Start.AddYears(5)).IsReady);
-        input.ReviewPoints[0].ResolvedAtUtc = DateTime.UtcNow; input.ReviewPoints[0].ResolutionReference = "Synthetic signed clarification";
+        input.ReviewPoints[0].ResolvedAtUtc = DateTime.UtcNow;
         Assert.True(PerformanceFeeCalculator.Calculate(input, PerformanceFeeCalculatorTests.Start.AddYears(5)).IsReady);
     }
 
@@ -51,6 +51,7 @@ public sealed class PerformanceFeePolicyTests(KcasWebApplicationFactory factory)
         var compliance = await ClientOnboardingServiceTests.ActorAsync(scope, KcasRoles.ComplianceAdministrator);
         var ki = await ClientOnboardingServiceTests.ActorAsync(scope, KcasRoles.Advisor);
         var reader = await ClientOnboardingServiceTests.ActorAsync(scope, KcasRoles.Reports);
+        var adviser = await ClientOnboardingServiceTests.ActorAsync(scope, KcasRoles.Advisor);
         var assignment = new GovernanceRoleAssignment { RoleType = "Key Individual", PersonName = "Synthetic convention KI", Email = ki.Identity!.Name, IsActive = true };
         var client = new Client { DisplayName = "Synthetic convention " + Guid.NewGuid().ToString("N"), SurnameOrEntityName = "Synthetic" };
         var account = new ClientInvestmentAccount { Client = client, AccountNumber = "POLICY-" + Guid.NewGuid().ToString("N"), InvestmentDate = PerformanceFeeCalculatorTests.Start };
@@ -91,14 +92,27 @@ public sealed class PerformanceFeePolicyTests(KcasWebApplicationFactory factory)
             Assert.True(FeeJson.Read<FeePreparation>(profile.Claims.Single().InputJson).RequiresRebuild);
             await Assert.ThrowsAsync<ValidationException>(() => fees.ApproveAsync(id, claimId, profile.Version, "Stale proposed snapshot", ki));
             input = FeeJson.Read<FeePreparation>(profile.PreparationJson);
-            await fees.PrepareAsync(id, profile.Version, input, "Refresh adopted convention, retaining discrepancy", compliance);
+            input.UseSharedPolicy = false;
+            input.MethodMatchesMandate = false;
+            await fees.PrepareAsync(id, profile.Version, input, "Refresh draft, retaining both outstanding review decisions", compliance);
+            profile = await fees.LoadAsync(id, compliance);
+            var adoptedPolicy = (await fees.SharedPolicyAsync(compliance))!;
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => fees.ConfirmFeeConventionAsync(id, profile.Version, null, adoptedPolicy.Version, true, null, adviser));
+            await Assert.ThrowsAsync<ValidationException>(() => fees.ConfirmFeeConventionAsync(id, profile.Version, null, policy.Version, true, null, compliance));
+            await fees.ConfirmFeeConventionAsync(id, profile.Version, null, adoptedPolicy.Version, true, null, compliance);
             profile = await fees.LoadAsync(id, compliance);
             var result = FeeJson.Read<FeeCalculationResult>(profile.Claims.Single().ResultJson);
             Assert.Single(result.Issues); Assert.Contains("disclosure", result.Issues.Single()); Assert.Equal(2242.50m, result.Total);
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => fees.ResolveFeeReviewPointAsync(id, profile.Version, "quote", "No KI authority", compliance));
-            await fees.ResolveFeeReviewPointAsync(id, profile.Version, "quote", "Synthetic actual signed correction reconciles the quote", ki);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => fees.ResolveFeeReviewPointAsync(id, profile.Version, "quote", true, null, adviser));
+            await Assert.ThrowsAsync<ValidationException>(() => fees.ResolveFeeReviewPointAsync(id, profile.Version, "quote", false, null, compliance));
+            await fees.ResolveFeeReviewPointAsync(id, profile.Version, "quote", true, null, compliance);
             profile = await fees.LoadAsync(id, ki);
             Assert.True(FeeJson.Read<FeeCalculationResult>(profile.Claims.Single().ResultJson).IsReady);
+            Assert.Equal(FeeClaimStages.Draft, profile.Claims.Single().Status);
+            var events = profile.Events.Where(x => x.Action is "FeeConventionConfirmed" or "FeeReconciliationConfirmed").ToList();
+            Assert.Equal(2, events.Count);
+            Assert.All(events, x => { Assert.Equal(claimId, x.ClaimId); Assert.Equal(compliance.Identity!.Name, x.RecordedBy); Assert.Equal("", x.Reference); });
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => fees.ApproveAsync(id, claimId, profile.Version, "Not a KI", compliance));
             await fees.ApproveAsync(id, claimId, profile.Version, "Synthetic independently supported claim approval", ki);
             var frozen = (await fees.LoadAsync(id, ki)).Claims.Single().InputJson;
             var adopted = (await fees.SharedPolicyAsync(compliance))!;

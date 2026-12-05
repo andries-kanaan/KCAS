@@ -17,6 +17,114 @@ namespace KCAS.Admin.Tests;
 public sealed class PerformanceFeeServiceTests(KcasWebApplicationFactory factory)
 {
     [Fact]
+    public async Task Bell_replaces_the_anniversary_with_the_current_review_and_does_not_repeat_it_after_surrender()
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var fees = scope.ServiceProvider.GetRequiredService<PerformanceFeeService>();
+        var bell = scope.ServiceProvider.GetRequiredService<UserActionService>();
+        var ki = await ClientOnboardingServiceTests.ActorAsync(scope, KcasRoles.Advisor);
+        var adviser = await ClientOnboardingServiceTests.ActorAsync(scope, KcasRoles.Advisor);
+        var assignment = new GovernanceRoleAssignment { RoleType = "Key Individual", PersonName = "Synthetic fee reviewer",
+            Email = ki.Identity!.Name, IsActive = true };
+        var client = new Client { DisplayName = "Synthetic fee notification", SurnameOrEntityName = "Synthetic" };
+        var account = new ClientInvestmentAccount { Client = client, AccountNumber = "BELL-" + Guid.NewGuid().ToString("N"),
+            InvestmentDate = PerformanceFeeCalculatorTests.Start };
+        db.GovernanceRoleAssignments.Add(assignment);
+        db.ClientInvestmentAccounts.Add(account);
+        await db.SaveChangesAsync();
+        var id = 0;
+        try
+        {
+            id = await fees.RegisterAsync(account.Id, adviser);
+            Assert.Contains(await bell.LoadAsync(ki), x => x.Key == $"pdf-anniversary:{id}");
+            var profile = await fees.LoadAsync(id, adviser);
+            var input = PerformanceFeeCalculatorTests.Input();
+            input.MethodMatchesMandate = false;
+            input.ClosingValue = 100000;
+            var claim = await fees.PrepareAsync(id, profile.Version, input, "Synthetic needs review", adviser);
+            var items = await bell.LoadAsync(ki);
+            Assert.Contains(items, x => x.Key == $"pdf-evidence:{id}");
+            Assert.DoesNotContain(items, x => x.Key == $"pdf-anniversary:{id}");
+
+            profile = await fees.LoadAsync(id, adviser);
+            input.MethodMatchesMandate = true;
+            await fees.PrepareAsync(id, profile.Version, input, "Synthetic ready for approval", adviser);
+            items = await bell.LoadAsync(ki);
+            Assert.Equal("Approve zero-fee review", Assert.Single(items, x => x.Key == $"pdf-approve:{claim}").Action);
+            Assert.DoesNotContain(items, x => x.Key == $"pdf-anniversary:{id}" || x.Key == $"pdf-evidence:{id}");
+            Assert.DoesNotContain(await bell.LoadAsync(adviser), x => x.Key == $"pdf-approve:{claim}");
+
+            account.SurrenderDate = input.To;
+            await db.SaveChangesAsync();
+            profile = await fees.LoadAsync(id, ki);
+            await fees.ApproveAsync(id, claim, profile.Version, "Synthetic final zero-fee review", ki);
+            items = await bell.LoadAsync(ki);
+            Assert.DoesNotContain(items, x => x.Key == $"pdf-anniversary:{id}" || x.Key == $"pdf-evidence:{id}" || x.Key == $"pdf-approve:{claim}");
+        }
+        finally { await Cleanup(db, id, account, client, assignment); }
+    }
+
+    [Fact]
+    public async Task Compliance_can_confirm_one_wrap_without_backdating_or_approving_a_claim()
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var service = scope.ServiceProvider.GetRequiredService<PerformanceFeeService>();
+        var compliance = await ClientOnboardingServiceTests.ActorAsync(scope, KcasRoles.ComplianceAdministrator);
+        var adviser = await ClientOnboardingServiceTests.ActorAsync(scope, KcasRoles.Advisor);
+        var client = new Client { DisplayName = "Synthetic mandate coverage", SurnameOrEntityName = "Synthetic" };
+        var account = new ClientInvestmentAccount { Client = client, AccountNumber = "COVERAGE-" + Guid.NewGuid().ToString("N"),
+            InvestmentDate = PerformanceFeeCalculatorTests.Start };
+        db.ClientInvestmentAccounts.Add(account);
+        await db.SaveChangesAsync();
+        var id = 0;
+        try
+        {
+            id = await service.RegisterAsync(account.Id, adviser);
+            var input = PerformanceFeeCalculatorTests.Input();
+            var first = PerformanceFeeCalculatorTests.Input();
+            var second = PerformanceFeeCalculatorTests.Input();
+            first.MandateEffectiveFrom = second.MandateEffectiveFrom = PerformanceFeeCalculatorTests.Start.AddDays(10);
+            first.MethodMatchesMandate = false;
+            input.Wraps = [new() { Code = "KA9", Input = first }, new() { Code = "KA6", Input = second }];
+            var profile = await service.LoadAsync(id, adviser);
+            await service.PrepareAsync(id, profile.Version, input, "Synthetic mandate gap", adviser);
+            profile = await service.LoadAsync(id, adviser);
+            var preparedBy = Assert.Single(profile.Claims).PreparedBy;
+
+            first.MandateConfirmation = new("forged", "Not approved", DateTime.UtcNow, "");
+            await Assert.ThrowsAsync<ValidationException>(() => service.PrepareAsync(id, profile.Version, input, "Forged confirmation", adviser));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => service.ConfirmMandateCoverageAsync(id, profile.Version, "KA9", true, null, adviser));
+            await Assert.ThrowsAsync<ValidationException>(() => service.ConfirmMandateCoverageAsync(id, profile.Version, "KA9", false, null, compliance));
+            await service.ConfirmMandateCoverageAsync(id, profile.Version, "KA9", true, null, compliance);
+
+            profile = await service.LoadAsync(id, compliance);
+            var claim = Assert.Single(profile.Claims);
+            var saved = FeeJson.Read<FeePreparation>(claim.InputJson);
+            var confirmed = saved.Wraps.Single(w => w.Code == "KA9").Input;
+            Assert.Equal(first.MandateEffectiveFrom, confirmed.MandateEffectiveFrom);
+            Assert.Equal("", confirmed.MandateConfirmation!.SupportingReference);
+            Assert.True(FeeMandateCoverageConfirmation.Applies(confirmed));
+            Assert.False(confirmed.MethodMatchesMandate);
+            Assert.Null(saved.Wraps.Single(w => w.Code == "KA6").Input.MandateConfirmation);
+            var result = FeeJson.Read<FeeCalculationResult>(claim.ResultJson);
+            Assert.DoesNotContain(result.Issues, x => x.StartsWith("KA9: Verify that the mandate covers"));
+            Assert.Contains(result.Issues, x => x.StartsWith("KA6: Verify that the mandate covers"));
+            Assert.Equal(FeeClaimStages.Draft, claim.Status);
+            Assert.Equal(preparedBy, claim.PreparedBy);
+            Assert.Null(claim.ApprovedBy);
+            var audit = Assert.Single(profile.Events, x => x.Action == "MandateCoverageConfirmed");
+            Assert.Equal(confirmed.MandateConfirmation.RecordedBy, audit.RecordedBy);
+            Assert.Equal(claim.Id, audit.ClaimId);
+
+            confirmed.To = confirmed.To!.Value.AddDays(1);
+            Assert.False(FeeMandateCoverageConfirmation.Covers(confirmed));
+        }
+        finally { await Cleanup(db, id, account, client, null); }
+    }
+
+    [Fact]
     public async Task Statement_preparation_records_scope_review_but_public_drafts_cannot_forge_its_resolution()
     {
         using var scope = factory.Services.CreateScope();

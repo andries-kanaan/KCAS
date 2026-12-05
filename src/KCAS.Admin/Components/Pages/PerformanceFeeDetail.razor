@@ -18,6 +18,91 @@
 @if (profile is not null)
 {
     var input = FeeJson.Read<FeePreparation>(profile.PreparationJson);
+    var draft = profile.Claims.SingleOrDefault(c => c.Status == FeeClaimStages.Draft);
+    var draftInput = draft is null ? null : FeeJson.Read<FeePreparation>(draft.InputJson);
+    var draftResult = draft is null ? null : FeeJson.Read<FeeCalculationResult>(draft.ResultJson);
+    var canRecordChecks = canReviewChecks && draftInput is { RequiresRebuild: false } &&
+        draft!.InputJson == profile.PreparationJson &&
+        !profile.Claims.Any(c => c.Status is FeeClaimStages.Approved or FeeClaimStages.Submitted or FeeClaimStages.Accepted);
+    @if (draftInput is not null && draftResult is not null)
+    {
+        var issues = draftResult.Issues.Distinct().ToHashSet(StringComparer.Ordinal);
+        var scopes = draftInput.Wraps.Count == 0 ? [new FeeWrapPreparation { Code = "", Input = draftInput }] : draftInput.Wraps;
+        var automaticConventions = scopes.Where(s => s.Input.SharedPolicyAppliedAutomatically && s.Input.MethodMatchesMandate).ToList();
+        var automaticEntries = draftInput.ReviewPoints.Where(p => p.Resolved && p.AutomaticSourceFingerprint is not null).ToList();
+        <section class="border-bottom pb-3 mb-3" aria-labelledby="fee-checklist">
+            <h2 id="fee-checklist">@(issues.Count > 0 ? $"Outstanding checklist ({issues.Count})" : "Outstanding checklist")</h2>
+            @if (issues.Count == 0)
+            {
+                <p class="mb-0">@(profile.CodexRequestVersion is not null ? "A preparation request is still open." : draftResult.IsReady ? "Review checks complete. Final KI approval remains." : "The draft calculation is not ready.")</p>
+                @if (canApprove && draftResult.IsReady && profile.CodexRequestVersion is null)
+                { <a href="#fee-approval">Go to KI approval</a> }
+            }
+            else
+            {
+                <ul class="mb-0">
+                    @if (canRecordChecks && sharedPolicy is { ApprovedAtUtc: not null } adopted)
+                    {
+                        @foreach (var scope in scopes.Where(s => PerformanceFeeService.PolicyEligible(s.Input) &&
+                            (s.Input.VatPercent is null || s.Input.VatPercent == adopted.VatPercent)))
+                        {
+                            var prefix = string.IsNullOrEmpty(scope.Code) ? "" : scope.Code + ": ";
+                            if (!issues.Remove(prefix + PerformanceFeeCalculator.ConventionIssue(scope.Input))) continue;
+                            <li class="mb-2" @key="scope.Code"><details>
+                                <summary>@(prefix)Confirm calculation convention</summary>
+                                <p class="mt-2 mb-1">@FeeSharedPolicy.Convention</p>
+                                <p class="mb-1">Adopted by @adopted.ApprovedBy. VAT on the fee: @adopted.VatPercent.ToString("0.####")%.</p>
+                                <FeeReviewConfirmation Confirmation="I confirm the adopted convention and VAT treatment apply to this mandate and fee period."
+                                                       Label="Record convention confirmation" Disabled="@(!ready || busy)"
+                                                       OnConfirm="reference => ConfirmConvention(scope.Code, adopted.Version, reference)" />
+                            </details></li>
+                        }
+                    }
+                    @foreach (var point in draftInput.ReviewPoints.Where(point => !point.Resolved))
+                    {
+                        if (!issues.Remove("Fee disclosure review: " + point.Detail)) continue;
+                        <li class="mb-2" @key="point.Key"><details>
+                            <summary>@(point.Key.StartsWith("fee-scope-entry-", StringComparison.Ordinal) ? "Confirm fee-period starting capital" : "Reconcile fee disclosure")</summary>
+                            <p class="mt-2 mb-1">@point.Detail</p>
+                            @if (canRecordChecks)
+                            {
+                                <FeeReviewConfirmation Confirmation="I confirm this review point has been checked and resolved."
+                                                       Label="Record reconciliation" Disabled="@(!ready || busy)"
+                                                       OnConfirm="reference => ResolveReviewPoint(point.Key, reference)" />
+                            }
+                        </details></li>
+                    }
+                    @foreach (var issue in issues)
+                    { <li class="mb-1">@issue</li> }
+                </ul>
+                @if (canPrepare && draftInput.StatementHistory is not null && !draftInput.RequiresRebuild && draft!.InputJson == profile.PreparationJson)
+                {
+                    @if (draftInput.AccountDependencies.Count == 0)
+                    {
+                        <button type="button" class="btn btn-outline-primary mt-2" disabled="@(!ready || busy)"
+                                @onclick="RefreshChecks">Refresh automatic checks</button>
+                    }
+                    else
+                    {
+                        <a class="d-inline-block mt-2" href="@($"/investments/performance-fees/{Id}/client-review")">Review connected accounts</a>
+                    }
+                }
+            }
+            @if (automaticConventions.Count > 0 || automaticEntries.Count > 0)
+            {
+                <details class="mt-2"><summary>Checks completed by KCAS</summary>
+                    <ul class="mt-2 mb-0">
+                        @foreach (var scope in automaticConventions)
+                        {
+                            <li>@(string.IsNullOrEmpty(scope.Code) ? "Account" : scope.Code): the recorded mandate matches the convention and VAT treatment adopted by @scope.Input.SharedPolicy?.ApprovedBy.</li>
+                        }
+                        @foreach (var point in automaticEntries)
+                        { <li>@point.ResolutionReference</li> }
+                    </ul>
+                </details>
+            }
+        </section>
+    }
     <dl class="row"><dt class="col-sm-3">Kanaan ID</dt><dd class="col-sm-9">@profile.Account.Client.KanaanId</dd>
         <dt class="col-sm-3">Administrator fee inception</dt><dd class="col-sm-9">@(profile.InceptionDate?.ToString("yyyy-MM-dd") ?? "Not yet verified")</dd>
         <dt class="col-sm-3">Next anniversary review</dt><dd class="col-sm-9">@(profile.NextReviewDate?.ToString("yyyy-MM-dd") ?? "Verify inception")</dd>
@@ -34,6 +119,61 @@
     {
         <section id="codex-handoff" class="mb-4"><h2>Codex handoff</h2><textarea class="form-control" rows="12" readonly value="@handoff" @ref="brief"></textarea>
         <button class="btn btn-outline-secondary mt-2" type="button" @onclick="Copy" disabled="@(!ready)"><i class="bi bi-clipboard" aria-hidden="true"></i> Copy handoff</button><span class="ms-2" role="status">@copyStatus</span></section>
+    }
+    @if (canRecordChecks)
+    {
+        <details class="border-top py-3">
+            <summary>Confirm mandate coverage</summary>
+            <div class="row g-3 mt-1">
+                @if (input.Wraps.Count > 0)
+                {
+                    <div class="col-md-5"><label>Fee scope
+                        <select class="form-select" @bind="mandateWrap" @bind:after="ResetMandateCheck">
+                            <option value="">Select the wrap</option>
+                            @foreach (var wrap in input.Wraps)
+                            { <option value="@wrap.Code">@wrap.Code: @wrap.Input.WrapFund</option> }
+                        </select>
+                    </label></div>
+                }
+                @{ var scope = input.Wraps.Count == 0 ? input : input.Wraps.FirstOrDefault(w => w.Code == mandateWrap)?.Input; }
+                @if (scope?.From is { } from && scope.To is { } to)
+                {
+                    <p class="mb-0">Fee period: @from.ToString("dd MMM yyyy") to @to.ToString("dd MMM yyyy")</p>
+                    var documents = mandateDocuments.Where(d => d.Wrap == mandateWrap).ToList();
+                    <div class="col-12">
+                        <strong>Mandate evidence</strong>
+                        @if (documents.Count > 0)
+                        {
+                            <ul class="mb-1">
+                                @foreach (var document in documents)
+                                {
+                                    <li><a href="@($"/investments/performance-fees/{Id}/mandates/{document.Key}.pdf")"
+                                           target="_blank" rel="noopener">Open PDF: @document.FileName</a></li>
+                                }
+                            </ul>
+                        }
+                        else
+                        {
+                            <p class="mb-1">No linked mandate PDF could be opened from this client's folder.</p>
+                        }
+                        @if (!string.IsNullOrWhiteSpace(scope.MandateReference))
+                        { <small class="text-muted">@scope.MandateReference</small> }
+                    </div>
+                    @if (FeeMandateCoverageConfirmation.Applies(scope) && scope.MandateConfirmation is { } recorded)
+                    { <p class="mb-0">Confirmed by @recorded.RecordedBy on @recorded.RecordedAtUtc.ToLocalTime().ToString("dd MMM yyyy HH:mm").</p> }
+                }
+                <div class="col-12"><label class="form-check">
+                    <InputCheckbox class="form-check-input" @bind-Value="mandateConfirmed" />
+                    <span class="form-check-label">I confirm the recorded mandate covers this fee period</span>
+                </label></div>
+                <div class="col-12"><label class="d-block">Supporting reference (optional)
+                    <input class="form-control" maxlength="2000" @bind="mandateEvidence" @bind:event="oninput" />
+                </label></div>
+            </div>
+            <button type="button" class="btn btn-outline-primary mt-2"
+                    disabled="@(!ready || busy || !mandateConfirmed || (input.Wraps.Count > 0 && string.IsNullOrEmpty(mandateWrap)))"
+                    @onclick="ConfirmMandate">Record mandate confirmation</button>
+        </details>
     }
     @foreach (var claim in profile.Claims.OrderByDescending(c => c.Id))
     {
@@ -58,7 +198,7 @@
             @foreach (var move in savedInput.Movements) { <tr><td>@move.Date.ToString("yyyy-MM-dd")</td><td>@move.Kind</td><td>@move.Amount.ToString("N2")</td><td>@move.ValueBeforeWithdrawal?.ToString("N2")</td><td>@move.Reference</td></tr> }
             </tbody></table></div>
         </details>
-        @if (result.Issues.Count > 0) { <div class="alert alert-warning"><ul class="mb-0">@foreach (var issue in result.Issues) { <li>@issue</li> }</ul></div> }
+        @if (claim.Status != FeeClaimStages.Draft && result.Issues.Count > 0) { <div class="alert alert-warning"><ul class="mb-0">@foreach (var issue in result.Issues) { <li>@issue</li> }</ul></div> }
         @if (result.Wraps.Count > 0)
         {
             <h3>Separate wrap calculations</h3><div class="table-responsive"><table class="table"><thead><tr><th>Wrap</th><th>Threshold (R)</th><th>Chargeable excess (R)</th><th>PDF excl. VAT (R)</th><th>VAT (R)</th><th>Total (R)</th><th>Status</th></tr></thead><tbody>
@@ -85,7 +225,7 @@
         </div>
         @if (claim.Status == FeeClaimStages.Draft && result.IsReady && canApprove && profile.CodexRequestVersion is null)
         {
-            <label class="form-label" for="approval-reason">KI decision reason</label><textarea id="approval-reason" class="form-control" rows="2" @bind="approvalReason"></textarea>
+            <label id="fee-approval" class="form-label" for="approval-reason">KI decision reason</label><textarea id="approval-reason" class="form-control" rows="2" @bind="approvalReason"></textarea>
             <button class="btn btn-primary my-2" type="button" disabled="@(!ready || busy || string.IsNullOrWhiteSpace(approvalReason))" @onclick="() => Approve(claim.Id)">@(result.Total == 0 ? "Approve zero-fee review" : "Approve fee claim")</button>
         }
         @if (canManage && claim.Status is FeeClaimStages.Draft or FeeClaimStages.Approved or FeeClaimStages.Submitted or FeeClaimStages.Accepted or FeeClaimStages.Deducted)
@@ -118,10 +258,13 @@
 @code {
     [Parameter] public int Id { get; set; }
     private PerformanceFeeProfile? profile;
+    private IReadOnlyList<FeeMandateDocument> mandateDocuments = [];
+    private FeeSharedPolicy? sharedPolicy;
     private System.Security.Claims.ClaimsPrincipal principal = new();
-    private bool ready, busy, canPrepare, canManage, canApprove;
+    private bool ready, busy, canPrepare, canManage, canApprove, canReviewChecks, mandateConfirmed;
     private string? error, message, handoff, copyStatus;
     private string approvalReason = "", action = "", eventReference = "", eventSummary = "";
+    private string mandateWrap = "", mandateEvidence = "";
     private decimal? eventAmount;
     private DateOnly occurredOn = DateOnly.FromDateTime(DateTime.Today);
     private ElementReference brief;
@@ -129,17 +272,37 @@
     protected override void OnAfterRender(bool firstRender) { if (firstRender) { ready = true; StateHasChanged(); } }
     protected override async Task OnParametersSetAsync()
     {
-        try { principal = (await AuthenticationStateProvider.GetAuthenticationStateAsync()).User; canManage = principal.HasClaim(KcasClaimTypes.Permission, KcasPermissions.InvestmentsManage); canPrepare = canManage || principal.HasClaim(KcasClaimTypes.Permission, KcasPermissions.ComplianceManage); await Reload(); canApprove = await Fees.CanApproveAsync(principal); }
+        mandateWrap = "";
+        ResetMandateCheck();
+        try { principal = (await AuthenticationStateProvider.GetAuthenticationStateAsync()).User; canManage = principal.HasClaim(KcasClaimTypes.Permission, KcasPermissions.InvestmentsManage); canPrepare = canManage || principal.HasClaim(KcasClaimTypes.Permission, KcasPermissions.ComplianceManage); canApprove = await Fees.CanApproveAsync(principal); canReviewChecks = await Fees.CanReviewFeeChecksAsync(principal); await Reload(); }
         catch (Exception ex) { error = ex.Message; }
     }
     private async Task Reload()
     {
         profile = await Fees.LoadAsync(Id, principal);
         handoff = await Fees.HandoffAsync(Id, principal);
+        mandateDocuments = canReviewChecks ? await Fees.MandateDocumentsAsync(Id, principal) : [];
+        sharedPolicy = canReviewChecks ? await Fees.SharedPolicyAsync(principal) : null;
     }
     private async Task Run(Func<Task> work, string success) { busy = true; error = message = null; try { await work(); await Reload(); message = success; } catch (Exception ex) { error = ex.Message; } finally { busy = false; } }
     private Task Request() => Run(async () => handoff = await Fees.RequestCodexAsync(Id, profile!.Version, principal), "Codex preparation requested. Compliance reviewers can find the request in the bell actions.");
     private Task Approve(int claimId) => Run(() => Fees.ApproveAsync(Id, claimId, profile!.Version, approvalReason, principal), "KI decision recorded. No administrator submission or payment has been assumed.");
+    private Task ConfirmConvention(string wrap, string policyVersion, string reference) =>
+        Run(() => Fees.ConfirmFeeConventionAsync(Id, profile!.Version, wrap, policyVersion, true, reference, principal), "Convention confirmation recorded.");
+    private Task ResolveReviewPoint(string key, string reference) =>
+        Run(() => Fees.ResolveFeeReviewPointAsync(Id, profile!.Version, key, true, reference, principal), "Fee reconciliation recorded.");
+    private async Task RefreshChecks()
+    {
+        var changed = false;
+        await Run(async () => changed = await Fees.RefreshAutomaticFeeChecksAsync(Id, profile!.Version, principal), "Automatic checks refreshed.");
+        if (!changed && error is null) message = "No additional checks could be cleared from the evidence on file.";
+    }
+    private void ResetMandateCheck() { mandateEvidence = ""; mandateConfirmed = false; }
+    private Task ConfirmMandate() => Run(async () =>
+    {
+        await Fees.ConfirmMandateCoverageAsync(Id, profile!.Version, mandateWrap, mandateConfirmed, mandateEvidence, principal);
+        ResetMandateCheck();
+    }, "Mandate coverage recorded. Other fee checks and claim approval still apply.");
     private Task Record(int claimId) => Run(() => Fees.RecordAsync(Id, claimId, profile!.Version, action, occurredOn, eventReference, eventSummary, eventAmount, principal), "Administrator action recorded.");
     private async Task Copy() { try { clipboard ??= await JS.InvokeAsync<IJSObjectReference>("import", "./Components/Pages/ClientOnboarding.razor.js"); copyStatus = await clipboard.InvokeAsync<bool>("copyBrief", brief) ? "Copied." : "Select and copy the handoff."; } catch (JSException) { copyStatus = "Select and copy the handoff."; } }
     public async ValueTask DisposeAsync() { if (clipboard is not null) { try { await clipboard.DisposeAsync(); } catch (JSDisconnectedException) { } } }

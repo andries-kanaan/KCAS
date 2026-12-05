@@ -70,6 +70,60 @@ public sealed class PerformanceFeeScopeEntryTests
         Assert.True(Assert.Single(rebuilt.ReviewPoints).Resolved);
     }
 
+    [Fact]
+    public void Matching_adopted_convention_and_proven_opening_clear_the_two_review_items_without_a_signoff()
+    {
+        var ledger = FeeStatementLedger.Merge([Document()], "SYNTHETIC");
+        var terms = PerformanceFeeCalculatorTests.Input();
+        terms.MethodMatchesMandate = false;
+        terms.MandateEffectiveFrom = Entry;
+        var input = ledger.Prepare(terms, null);
+        var child = Assert.Single(input.Wraps).Input;
+        var point = Assert.Single(input.ReviewPoints);
+        var policy = new FeeSharedPolicy { Version = "adopted", ApprovedAtUtc = DateTime.UtcNow, ApprovedBy = "Synthetic KI",
+            MethodReference = "Recorded convention", VatReference = "Recorded VAT basis" };
+
+        PerformanceFeeService.ApplyAutomaticScopeEntryReviews(input, ledger, DateTime.UtcNow);
+        Assert.False(point.Resolved);
+        PerformanceFeeService.ApplyAutomaticConvention(input, policy);
+        PerformanceFeeService.ApplyAutomaticScopeEntryReviews(input, ledger, DateTime.UtcNow);
+        Assert.True(child.MethodMatchesMandate);
+        Assert.True(child.SharedPolicyAppliedAutomatically);
+        Assert.Equal("adopted", child.SharedPolicy!.Version);
+        Assert.Equal("KCAS", point.ResolvedBy);
+        Assert.Equal(ledger.History.SourceFingerprint, point.AutomaticSourceFingerprint);
+        Assert.Contains("100,000.00", point.ResolutionReference);
+        var saved = FeeJson.Write(input);
+        PerformanceFeeService.ApplyAutomaticConvention(input, policy);
+        PerformanceFeeService.ApplyAutomaticScopeEntryReviews(input, ledger, DateTime.UtcNow.AddMinutes(1));
+        Assert.Equal(saved, FeeJson.Write(input));
+
+        child.OpeningHighWaterMark = 110000;
+        PerformanceFeeService.ApplyAutomaticScopeEntryReviews(input, ledger, DateTime.UtcNow);
+        Assert.False(point.Resolved);
+        Assert.Equal(110000m, child.OpeningHighWaterMark);
+    }
+
+    [Fact]
+    public void Draft_convention_conflicting_VAT_and_out_of_period_mandates_are_not_auto_confirmed()
+    {
+        var terms = PerformanceFeeCalculatorTests.Input();
+        terms.MethodMatchesMandate = false;
+        var policy = new FeeSharedPolicy { Version = "proposed", VatPercent = 15 };
+        PerformanceFeeService.ApplyAutomaticConvention(terms, policy);
+        Assert.False(terms.MethodMatchesMandate);
+        policy.ApprovedAtUtc = DateTime.UtcNow;
+        terms.VatPercent = 0;
+        PerformanceFeeService.ApplyAutomaticConvention(terms, policy);
+        Assert.False(terms.MethodMatchesMandate);
+        Assert.Equal(0m, terms.VatPercent);
+        terms.VatPercent = 15;
+        terms.MandateEffectiveFrom = terms.From!.Value.AddDays(1);
+        PerformanceFeeService.ApplyAutomaticConvention(terms, policy);
+        Assert.False(terms.MethodMatchesMandate);
+        Assert.False(terms.UseSharedPolicy);
+    }
+
     internal static FeeStatementDocument Document()
     {
         FeeStatementRow Row(string key, string wrap, string kind, DateOnly date, decimal amount, decimal units, decimal balance) => new()

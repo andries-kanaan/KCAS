@@ -606,7 +606,8 @@ public sealed class ClientRiskAssessmentService(
     {
         var asAtDate = query.AsAtDate ?? DateOnly.FromDateTime(DateTime.Today);
         var clients = await db.Clients.AsNoTracking()
-            .Where(client => client.LifecycleStatus == ClientLifecycleStatuses.Current)
+            .Where(client => client.LifecycleStatus == ClientLifecycleStatuses.Current ||
+                client.LifecycleStatus == ClientLifecycleStatuses.Inactive)
             .Include(client => client.RiskAssessments.Where(assessment =>
                 assessment.Status != ClientRiskAssessmentStatuses.Superseded))
                 .ThenInclude(assessment => assessment.MethodologyVersion)
@@ -1079,12 +1080,12 @@ public sealed class ClientRiskAssessmentService(
     }
 
     private async Task<bool> CanAssessClientAsync(Client client) => IsAssessableLifecycle(client.LifecycleStatus) ||
-        client.RequiresClientAcceptance && client.LifecycleStatus == ClientLifecycleStatuses.Unreviewed &&
+        client.RequiresClientAcceptance && client.LifecycleStatus is (ClientLifecycleStatuses.Unreviewed or ClientLifecycleStatuses.Prospect) &&
         !await db.ClientInvestmentAccounts.AnyAsync(x => x.ClientId == client.Id) &&
         !await db.ClientFundValuations.AnyAsync(x => x.ClientId == client.Id);
 
     private static bool IsAssessableLifecycle(string lifecycleStatus)
-        => lifecycleStatus is not (ClientLifecycleStatuses.Unreviewed or ClientLifecycleStatuses.Duplicate);
+        => lifecycleStatus is not (ClientLifecycleStatuses.Unreviewed or ClientLifecycleStatuses.Prospect or ClientLifecycleStatuses.Duplicate);
 
     private static ClientEvidenceItem? CurrentVerifiedEvidence(IEnumerable<ClientEvidenceItem> items, string evidenceType)
         => items

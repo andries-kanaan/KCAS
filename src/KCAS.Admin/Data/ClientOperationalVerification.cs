@@ -89,7 +89,10 @@ public static class ClientVerificationFields
         };
 }
 
-public sealed record ClientLifecycleReviewRequest(string Status, int? DuplicateOfClientId, string Reason);
+public sealed record ClientLifecycleReviewRequest(string Status, int? DuplicateOfClientId, string Reason,
+    DateOnly? EndedOn = null, string? EndEvidence = null);
+
+public sealed record ClientRelationshipEnd(DateOnly EndedOn, string EndEvidence);
 
 public sealed record ClientVerificationCreateRequest(
     string FieldCode,
@@ -119,6 +122,7 @@ public sealed record ClientOperationalPortfolioItem(
 public sealed class ClientOperationalReviewModel
 {
     public required Client Client { get; init; }
+    public ClientRelationshipEnd? RelationshipEnd { get; init; }
     public required IReadOnlyList<ClientVerificationItem> VerificationItems { get; init; }
     public int PendingCount => VerificationItems.Count(item => item.Status == ClientVerificationStatuses.Pending);
     public int BlockingCount => VerificationItems.Count(item =>
