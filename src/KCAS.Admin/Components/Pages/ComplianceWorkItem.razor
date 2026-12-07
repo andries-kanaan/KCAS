@@ -29,6 +29,13 @@ else
     {
         <div class="alert alert-info"><a href="@($"/compliance/insurance/{policyId}")">Open PI renewal</a></div>
     }
+    @if (model.Task.TaskType == ComplianceTaskTypes.InactivityReview && model.Task.ClientId is int clientId)
+    {
+        <AuthorizeView Policy="@KcasPermissions.ClientsView">
+            <a class="btn btn-outline-secondary mb-3" href="@($"/clients/{clientId}/verification")">Review client lifecycle</a>
+        </AuthorizeView>
+        <p>@model.Task.EvidenceSummary</p>
+    }
     <section class="work-area">
         <h2>Controlled action reason</h2>
         <input class="form-control" @bind="reason" placeholder="Required for every change or decision" />

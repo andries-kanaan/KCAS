@@ -127,6 +127,7 @@ builder.Services.AddScoped<ClientEvidenceReadinessService>();
 builder.Services.AddScoped<ClientEntityOwnershipService>();
 builder.Services.AddScoped<ClientRiskAssessmentService>();
 builder.Services.AddScoped<ClientOperationalVerificationService>();
+builder.Services.AddScoped<ClientInactivityService>();
 builder.Services.AddScoped<ClientPopulationSnapshot>();
 builder.Services.AddScoped<ClientComplianceReviewService>();
 builder.Services.AddScoped<ClientAdviceService>();
@@ -154,6 +155,7 @@ builder.Services.AddScoped<EmployeeTransferService>();
 if (!builder.Environment.IsEnvironment("Testing"))
 {
     builder.Services.AddHostedService<EmployeeReviewReminderJob>();
+    builder.Services.AddHostedService<ClientInactivityJob>();
     builder.Services.AddHostedService<InsuranceReminderJob>();
     builder.Services.AddHostedService<SanctionsAutomationJob>();
 }

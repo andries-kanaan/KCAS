@@ -23,6 +23,9 @@
                 <a class="btn btn-outline-primary" href="/compliance/review-transfers">Transfer completed reviews</a>
             </Authorized>
         </AuthorizeView>
+        <AuthorizeView Policy="@KcasPermissions.ComplianceManage">
+            <a class="btn btn-outline-secondary" href="/clients/operational-review/inactivity">Inactivity review</a>
+        </AuthorizeView>
         <a class="btn btn-outline-secondary" href="/clients">Back to clients</a>
     </div>
 </div>

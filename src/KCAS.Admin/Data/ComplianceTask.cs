@@ -46,6 +46,7 @@ public static class ComplianceTaskTypes
     public const string Complaint = "Complaint";
     public const string CodexReview = "CodexReview";
     public const string PeriodicReview = "PeriodicReview";
+    public const string InactivityReview = "InactivityReview";
     public const string TriggerReview = "TriggerReview";
     public const string Edd = "EDD";
     public const string ScreeningEscalation = "ScreeningEscalation";
@@ -60,7 +61,7 @@ public static class ComplianceTaskTypes
     public static readonly IReadOnlyList<string> All =
     [
         InsuranceRenewal, AdvicePreparation, CodexReview, PeriodicReview, TriggerReview, Edd, ScreeningEscalation, UnusualActivityReview,
-        ControlTest, TreatmentAction, Finding, Training, Exception, Remediation, SanctionsCoverage, Complaint
+        ControlTest, TreatmentAction, Finding, Training, Exception, Remediation, SanctionsCoverage, Complaint, InactivityReview
     ];
 
     public static readonly IReadOnlyList<string> Material = [Edd, ScreeningEscalation, UnusualActivityReview];
@@ -71,6 +72,7 @@ public static class ComplianceTaskTypes
         AdvicePreparation => "Codex advice preparation",
         CodexReview => "Codex client review",
         PeriodicReview => "Periodic client review",
+        InactivityReview => "24-month inactivity review",
         TriggerReview => "Trigger-event client review",
         Edd => "Enhanced due diligence",
         ScreeningEscalation => "Screening escalation",

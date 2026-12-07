@@ -189,8 +189,10 @@ public sealed class UserActionService(IDbContextFactory<ApplicationDbContext> fa
                 var pending = task.Status == ComplianceWorkStatuses.PendingClosure;
                 var mine = IsMe(task.Owner) || receivesReviews && task.Owner == ComplianceWorkService.ComplianceReviewAudience ||
                     ki && task.Owner == "Key Individuals";
+                var canReviewInactivity = task.TaskType == ComplianceTaskTypes.InactivityReview &&
+                    receivesReviews && Can(KcasPermissions.ComplianceApprove);
                 if (pending ? controlled || !Can(KcasPermissions.ComplianceApprove) || AlreadyApproved(nameof(ComplianceTask), task.Id, ComplianceStatuses.Closed)
-                    : !Can(KcasPermissions.ComplianceManage) || !mine) continue;
+                    : (!Can(KcasPermissions.ComplianceManage) && !canReviewInactivity) || !mine) continue;
                 var subject = subjectTasks.FirstOrDefault(x => x.ComplianceTaskId == task.Id);
                 var url = task.TaskType switch
                 {
@@ -205,6 +207,7 @@ public sealed class UserActionService(IDbContextFactory<ApplicationDbContext> fa
                 {
                     ComplianceTaskTypes.InsuranceRenewal => "Review PI renewal",
                     ComplianceTaskTypes.PeriodicReview or ComplianceTaskTypes.TriggerReview => "Complete client compliance review",
+                    ComplianceTaskTypes.InactivityReview => "Review inactive relationship",
                     ComplianceTaskTypes.SanctionsCoverage when task.LinkedEntityType == nameof(SanctionsSourceCheck) => "Refresh official sanctions source",
                     ComplianceTaskTypes.SanctionsCoverage => "Check sanctions coverage",
                     ComplianceTaskTypes.Complaint => "Action complaint",

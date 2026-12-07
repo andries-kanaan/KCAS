@@ -1,0 +1,164 @@
+@page "/clients/operational-review/inactivity"
+@rendermode InteractiveServer
+@attribute [Authorize(Policy = KcasPermissions.ComplianceManage)]
+@using System.ComponentModel.DataAnnotations
+@using KCAS.Admin.Data
+@using KCAS.Admin.Security
+@inject ClientInactivityService Inactivity
+@inject AuthenticationStateProvider Auth
+
+<PageTitle>Client inactivity review</PageTitle>
+
+<div class="page-header">
+    <div><p class="eyebrow">Client reviews</p><h1>Inactivity review</h1></div>
+    <div class="header-actions"><a class="btn btn-outline-secondary" href="/clients/operational-review">Back to client reviews</a></div>
+</div>
+
+@if (error is not null)
+{
+    <div class="alert alert-danger" role="alert">@error</div>
+}
+@if (message is not null)
+{
+    <div class="alert alert-success" role="status">@message</div>
+}
+
+<div class="d-flex gap-3 flex-wrap align-items-end mb-3">
+    <div>
+        <label class="form-label" for="inactivity-period">Show</label>
+        <select id="inactivity-period" class="form-select" @bind="period" @bind:after="ClearSelection" disabled="@busy">
+            <option value="due">12+ months</option>
+            <option value="review">24+ months</option>
+            <option value="upcoming">Upcoming 12-month checks</option>
+        </select>
+    </div>
+    <div>
+        <label class="form-label" for="inactivity-search">Client or Kanaan ID</label>
+        <input id="inactivity-search" type="search" class="form-control" @bind="search" @bind:event="oninput" @bind:after="ClearSelection" disabled="@busy" />
+    </div>
+    <button class="btn btn-outline-secondary" type="button" @onclick="ReloadAsync" disabled="@busy">
+        <i class="bi bi-arrow-clockwise" aria-hidden="true"></i> Refresh preview
+    </button>
+    <span class="text-muted" role="status">@(busy ? "Working..." : $"{Visible.Count()} records")</span>
+</div>
+
+<div class="table-responsive">
+    <table class="table align-middle">
+        <thead>
+            <tr>
+                <th scope="col"><input type="checkbox" class="form-check-input" aria-label="Select all eligible visible clients"
+                    checked="@AllSelected" disabled="@(busy || !Visible.Any(x => x.CanConfirm))" @onchange="SelectVisible" /></th>
+                <th scope="col">Kanaan ID</th><th scope="col">Client</th><th scope="col">Recorded status</th>
+                <th scope="col">Last surrender</th><th scope="col">Last dated activity</th>
+                <th scope="col">12-month date</th><th scope="col">24-month date</th><th scope="col">Review</th>
+            </tr>
+        </thead>
+        <tbody>
+            @foreach (var row in Visible)
+            {
+                <tr @key="row.ClientId">
+                    <td><input type="checkbox" class="form-check-input" aria-label="@($"Select {row.Name}")"
+                        checked="@selected.ContainsKey(row.ClientId)" disabled="@(busy || !row.CanConfirm)"
+                        @onchange="e => Toggle(row, e.Value is true)" /></td>
+                    <td>@row.KanaanId</td>
+                    <td><a href="@($"/clients/{row.ClientId}/verification")">@row.Name</a></td>
+                    <td>@row.Status</td><td>@DateText(row.LastSurrender)</td><td>@DateText(row.LastActivity)</td>
+                    <td>@DateText(row.InactiveOn)</td><td>@DateText(row.ReviewOn)</td>
+                    <td>
+                        @(row.Warning ?? (row.Status == ClientLifecycleStatuses.Inactive
+                            ? row.ReviewOn <= Today ? "24-month review due" : "Already Inactive"
+                            : row.Confirmed ? "Scope confirmed"
+                            : !row.CanConfirm ? "Review individually"
+                            : row.InactiveOn <= Today ? "Proposed: Inactive" : "Eligible for advance confirmation"))
+                    </td>
+                </tr>
+            }
+            @if (!busy && !Visible.Any())
+            {
+                <tr><td colspan="9" class="text-muted">No records in this view.</td></tr>
+            }
+        </tbody>
+    </table>
+</div>
+
+@if (selected.Count > 0)
+{
+    <fieldset disabled="@busy" class="mb-3">
+        <legend class="h5">Confirm @selected.Count selected records</legend>
+        <div class="form-check mb-2">
+            <input id="scope-confirm" class="form-check-input" type="checkbox" @bind="attested" />
+            <label class="form-check-label" for="scope-confirm">
+                I confirmed the continuing relationship and full withdrawals. No separate active service, pending instruction or recorded termination was found for these clients.
+            </label>
+        </div>
+        <label class="form-label" for="inactivity-reason">Review reason or reference</label>
+        <textarea id="inactivity-reason" class="form-control mb-2" rows="2" maxlength="700" @bind="reason" @bind:event="oninput"></textarea>
+        <button class="btn btn-primary" type="button" @onclick="ApplyAsync" disabled="@(!attested || string.IsNullOrWhiteSpace(reason))">
+            @(period == "upcoming" ? "Confirm scope for future review" : "Mark selected Inactive")
+        </button>
+    </fieldset>
+}
+
+@code {
+    private IReadOnlyList<ClientInactivityRow> rows = [];
+    private readonly Dictionary<int, string> selected = [];
+    private string period = "due";
+    private string search = "";
+    private string reason = "";
+    private string? error;
+    private string? message;
+    private bool attested;
+    private bool busy;
+    private DateOnly Today => ClientInactivityService.LocalDate(DateTime.UtcNow);
+    private IEnumerable<ClientInactivityRow> Visible => rows.Where(r =>
+        (period == "upcoming" ? r.InactiveOn > Today && r.Status == ClientLifecycleStatuses.Current :
+         period == "review" ? r.ReviewOn <= Today : r.InactiveOn <= Today) &&
+        (string.IsNullOrWhiteSpace(search) || r.Name.Contains(search.Trim(), StringComparison.OrdinalIgnoreCase) ||
+         r.KanaanId?.Contains(search.Trim(), StringComparison.OrdinalIgnoreCase) == true));
+    private bool AllSelected => Visible.Any(x => x.CanConfirm) && Visible.Where(x => x.CanConfirm).All(x => selected.ContainsKey(x.ClientId));
+
+    protected override Task OnInitializedAsync() => ReloadAsync();
+
+    private async Task ReloadAsync()
+    {
+        busy = true;
+        error = null;
+        try { rows = await Inactivity.PreviewAsync((await Auth.GetAuthenticationStateAsync()).User); }
+        catch (Exception) { error = "The inactivity preview could not be loaded. Refresh to retry."; }
+        finally { busy = false; ClearSelection(); }
+    }
+
+    private async Task ApplyAsync()
+    {
+        if (busy || !attested || selected.Count == 0) return;
+        busy = true;
+        message = error = null;
+        try
+        {
+            var result = await Inactivity.ConfirmAsync((await Auth.GetAuthenticationStateAsync()).User, selected, reason);
+            message = result.ConfirmedForLater > 0
+                ? $"Scope confirmed for {result.ConfirmedForLater} future checks. {result.Classified} marked Inactive today."
+                : $"{result.Classified} marked Inactive.";
+            reason = "";
+            await ReloadAsync();
+        }
+        catch (ValidationException e) { error = e.Message; ClearSelection(); }
+        catch (Exception) { error = "The review could not be applied. Refresh the preview before retrying."; ClearSelection(); }
+        finally { busy = false; }
+    }
+
+    private void Toggle(ClientInactivityRow row, bool include)
+    {
+        if (include && row.CanConfirm) selected[row.ClientId] = row.Version;
+        else selected.Remove(row.ClientId);
+        attested = false;
+    }
+
+    private void SelectVisible(ChangeEventArgs e)
+    {
+        foreach (var row in Visible.Where(x => x.CanConfirm)) Toggle(row, e.Value is true);
+    }
+
+    private void ClearSelection() { selected.Clear(); attested = false; }
+    private static string DateText(DateOnly value) => value.ToString("dd MMM yyyy");
+}

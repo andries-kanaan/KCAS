@@ -152,6 +152,13 @@ public sealed class ClientOperationalVerificationService(ApplicationDbContext db
             }
         }
 
+        ApplyLifecycle(db, client, request, user, DateTime.UtcNow, relationshipEnd);
+        await db.SaveChangesAsync();
+    }
+
+    internal static void ApplyLifecycle(ApplicationDbContext db, Client client, ClientLifecycleReviewRequest request,
+        string user, DateTime atUtc, ClientRelationshipEnd? relationshipEnd = null)
+    {
         var oldValue = JsonSerializer.Serialize(new
         {
             client.LifecycleStatus,
@@ -163,12 +170,12 @@ public sealed class ClientOperationalVerificationService(ApplicationDbContext db
             ? request.DuplicateOfClientId
             : null;
         client.LifecycleReason = request.Reason.Trim();
-        client.LifecycleReviewedAtUtc = DateTime.UtcNow;
+        client.LifecycleReviewedAtUtc = atUtc;
         client.LifecycleReviewedBy = user;
         client.IsActive = ClientLifecycleStatuses.IsContinuingRelationship(request.Status);
         client.RequiresClientAcceptance |= request.Status == ClientLifecycleStatuses.Prospect;
-        client.UpdatedAtUtc = DateTime.UtcNow;
-        db.ComplianceAuditEvents.Add(CreateAudit(
+        client.UpdatedAtUtc = atUtc;
+        var audit = CreateAudit(
             client.Id,
             "LifecycleClassified",
             user,
@@ -180,8 +187,9 @@ public sealed class ClientOperationalVerificationService(ApplicationDbContext db
                 client.DuplicateOfClientId,
                 client.IsActive,
                 RelationshipEnd = relationshipEnd
-            })));
-        await db.SaveChangesAsync();
+            }));
+        audit.TimestampUtc = atUtc;
+        db.ComplianceAuditEvents.Add(audit);
     }
 
     public async Task<int> AddVerificationItemAsync(
