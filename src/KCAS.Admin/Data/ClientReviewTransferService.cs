@@ -2221,7 +2221,10 @@ public sealed class ClientReviewTransferService(
 
     private static string? ResolveTransferClientFolder(Client client, string? activeClientFolderRoot)
     {
-        var folderFromEvidence = InferClientFolderFromEvidence(client, activeClientFolderRoot);
+        var folderFromEvidence = InferClientFolderFromEvidence(client.EvidenceItems
+            .Where(item => item.Status == ClientEvidenceStatuses.Verified &&
+                           item.OwnershipStatus == ClientEvidenceOwnershipStatuses.Confirmed)
+            .Select(item => item.SourcePath), activeClientFolderRoot);
         if (folderFromEvidence is not null)
         {
             return folderFromEvidence;
@@ -2229,19 +2232,16 @@ public sealed class ClientReviewTransferService(
         return MapClientFolderToLiveRoot(client.ClientFolder, activeClientFolderRoot);
     }
 
-    private static string? InferClientFolderFromEvidence(Client client, string? activeClientFolderRoot)
+    internal static string? InferClientFolderFromEvidence(IEnumerable<string?> verifiedPaths, string? activeClientFolderRoot)
     {
         if (string.IsNullOrWhiteSpace(activeClientFolderRoot))
         {
             return null;
         }
         var root = NormalizeWindowsPath(activeClientFolderRoot).TrimEnd('\\');
-        var candidateFolders = client.EvidenceItems
-            .Where(item =>
-                item.Status == ClientEvidenceStatuses.Verified &&
-                item.OwnershipStatus == ClientEvidenceOwnershipStatuses.Confirmed &&
-                !string.IsNullOrWhiteSpace(item.SourcePath))
-            .Select(item => NormalizeWindowsPath(item.SourcePath!))
+        var candidateFolders = verifiedPaths
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(path => NormalizeWindowsPath(path!))
             .Where(path => path.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase))
             .Select(path =>
             {

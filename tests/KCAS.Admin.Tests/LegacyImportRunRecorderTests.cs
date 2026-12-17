@@ -217,6 +217,7 @@ public sealed class LegacyImportRunRecorderTests(KcasWebApplicationFactory facto
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var manualId = Random.Shared.Next(1_000_000_000, 2_000_000_000);
 
         db.ClientFundValuations.RemoveRange(db.ClientFundValuations.Where(item => item.LegacyFundId == 902101 || item.LegacyFundId == 902102));
         db.LegacySourceSnapshots.RemoveRange(db.LegacySourceSnapshots.Where(item => item.SourceId == 902001 || item.SourceId == 902101));
@@ -231,6 +232,11 @@ public sealed class LegacyImportRunRecorderTests(KcasWebApplicationFactory facto
             ClientCategory = ClientCategories.NaturalPerson
         };
         db.Clients.Add(client);
+        db.ClientFundValuations.AddRange(
+            new ClientFundValuation { Client = client, LegacyFundId = -manualId, FundName = "KCAS allocation",
+                AmountZar = 123m, PayloadJson = "{}" },
+            new ClientFundValuation { Client = client, LegacyFundId = manualId, FundName = "Manual provider",
+                AmountZar = 456m, PayloadJson = """{"source":"ManualProviderStatement"}""" });
         db.ClientFundValuations.Add(new ClientFundValuation
         {
             Client = client,
@@ -271,6 +277,8 @@ public sealed class LegacyImportRunRecorderTests(KcasWebApplicationFactory facto
 
         Assert.False(await db.ClientFundValuations.AnyAsync(item => item.LegacyFundId == 902101));
         Assert.False(await db.ClientFundValuations.AnyAsync(item => item.LegacyFundId == 902102));
+        Assert.True(await db.ClientFundValuations.AnyAsync(item => item.LegacyFundId == -manualId && item.AmountZar == 123m));
+        Assert.True(await db.ClientFundValuations.AnyAsync(item => item.LegacyFundId == manualId && item.AmountZar == 456m));
         Assert.False(await db.LegacySourceSnapshots.AnyAsync(item => item.SourceTable == "tbl_fund" && item.SourceId == 902101));
         Assert.True(await db.LegacySourceSnapshots.AnyAsync(item => item.SourceTable == "tbl_client" && item.SourceId == 902001));
 
@@ -287,6 +295,8 @@ public sealed class LegacyImportRunRecorderTests(KcasWebApplicationFactory facto
             await LegacyImportWebService.DeleteImportedFundValuationDataAsync(db, CancellationToken.None);
             Assert.True(await db.ClientFundValuations.AnyAsync(item => item.LegacyFundId == 902101));
             Assert.False(await db.ClientFundValuations.AnyAsync(item => item.LegacyFundId == 902102));
+            Assert.True(await db.ClientFundValuations.AnyAsync(item => item.LegacyFundId == manualId && item.AmountZar == 456m));
+            Assert.True(await db.ClientFundValuations.AnyAsync(item => item.LegacyFundId == -manualId && item.AmountZar == 123m));
         }
         finally
         {
@@ -525,9 +535,21 @@ public sealed class LegacyImportRunRecorderTests(KcasWebApplicationFactory facto
         db.LegacyImportRowStates.Add(row);
         await db.SaveChangesAsync();
 
-        await service.ApplyRecommendedActionAsync(row.Id, "reviewer@example.test");
+        var historicalMissing = new LegacyImportRowState
+        {
+            LegacyImportRunId = run.Id, SourceTable = "tbl_fund", SourceId = -12345,
+            Classification = LegacyImportClassifications.MissingFromSource,
+            ApplyStatus = LegacyImportApplyStatuses.PendingReview,
+            BaselinePayloadJson = """{"source":"ManualProviderStatement"}"""
+        };
+        db.LegacyImportRowStates.Add(historicalMissing);
+        await db.SaveChangesAsync();
+        Assert.Equal(0, await LegacyFundValuationOwnership.RefreshCountAsync(db, run.Id));
+        Assert.True(LegacyFundValuationOwnership.IsProtectedRow(historicalMissing));
+        Assert.Equal(1, await service.ApplyRecommendedActionsForRunAsync(run.Id, "reviewer@example.test"));
 
         db.ChangeTracker.Clear();
+        Assert.Equal(LegacyImportRunStatuses.Completed, (await db.LegacyImportRuns.FindAsync(run.Id))!.Status);
         var updatedAccount = await db.ClientInvestmentAccounts.SingleAsync(item => item.LegacyInvestmentAccountId == legacyAccountId);
         var updatedRow = await db.LegacyImportRowStates.Include(item => item.Differences).SingleAsync(item => item.Id == row.Id);
         var snapshot = await db.LegacySourceSnapshots.SingleAsync(item => item.SourceTable == "tbl_investmentaccount" && item.SourceId == legacyAccountId);

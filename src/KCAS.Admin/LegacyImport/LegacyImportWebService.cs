@@ -462,6 +462,7 @@ public sealed class LegacyImportWebService(
         }
 
         await ApplyRecommendedActionCoreAsync(db, row, reviewedBy, cancellationToken);
+        await RefreshRunReviewStatusAsync(db, row.LegacyImportRunId, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
     }
 
@@ -483,6 +484,7 @@ public sealed class LegacyImportWebService(
             await ApplyRecommendedActionCoreAsync(db, row, reviewedBy, cancellationToken);
         }
 
+        await RefreshRunReviewStatusAsync(db, runId, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
         return recommendedRows.Count;
     }
@@ -713,7 +715,6 @@ public sealed class LegacyImportWebService(
 
         row.ApplyStatus = LegacyImportApplyStatuses.Applied;
         await AcceptSourceSnapshotAsync(db, row, cancellationToken);
-        await RefreshRunReviewStatusAsync(db, row.LegacyImportRunId, cancellationToken);
     }
 
     private static RecommendedImportActionType GetRecommendedActionType(LegacyImportRowState row)
@@ -856,7 +857,9 @@ public sealed class LegacyImportWebService(
                     .Include(item => item.LegacySnapshots)
                     .SingleAsync(item => item.LegacyClientId == row.SourceId, cancellationToken);
                 var mappedClient = LegacyClientImportMapper.Map(values, DateTime.UtcNow);
-                LegacyClientImportMapper.ApplyUpdatedGraph(client, mappedClient);
+                var root = await LegacyClientFolderResolver.LoadRootAsync(db, cancellationToken);
+                var folder = await LegacyClientFolderResolver.ResolveAsync(db, client, mappedClient.ClientFolder, root, cancellationToken);
+                LegacyClientImportMapper.ApplyUpdatedGraph(client, mappedClient, folder);
                 client.LegacyReconciliationStatus = LegacyReconciliationStatuses.Reconciled;
                 break;
 
@@ -880,6 +883,8 @@ public sealed class LegacyImportWebService(
 
             case "tbl_fund":
                 var fund = await db.ClientFundValuations.SingleAsync(item => item.LegacyFundId == row.SourceId, cancellationToken);
+                if (LegacyFundValuationOwnership.IsLocal(fund.LegacyFundId, fund.PayloadJson))
+                    throw new InvalidOperationException("This valuation is maintained in KCAS and cannot be overwritten by a legacy import.");
                 var mappedFund = LegacyFundValuationImportMapper.Map(values, fund.ClientId, DateTime.UtcNow);
                 if ((IalMonthlyBalanceService.Owns(fund.CompanyDescription, fund.Administrator) ||
                      IalMonthlyBalanceService.Owns(mappedFund.CompanyDescription, mappedFund.Administrator)) &&
@@ -932,8 +937,12 @@ public sealed class LegacyImportWebService(
 
     private static async Task RefreshRunReviewStatusAsync(ApplicationDbContext db, long runId, CancellationToken cancellationToken)
     {
-        var hasPendingReview = await db.LegacyImportRowStates
-            .AnyAsync(row => row.LegacyImportRunId == runId && row.ApplyStatus == LegacyImportApplyStatuses.PendingReview, cancellationToken);
+        // Reviews are saved together. Use tracked decisions rather than the pre-save SQL status.
+        var pending = await db.LegacyImportRowStates.AsTracking()
+            .Where(row => row.LegacyImportRunId == runId && row.ApplyStatus == LegacyImportApplyStatuses.PendingReview)
+            .ToListAsync(cancellationToken);
+        var hasPendingReview = pending.Any(row => row.ApplyStatus == LegacyImportApplyStatuses.PendingReview &&
+                                                  !LegacyFundValuationOwnership.IsProtectedRow(row));
         var run = await db.LegacyImportRuns.SingleAsync(run => run.Id == runId, cancellationToken);
         if (!hasPendingReview && run.Status == LegacyImportRunStatuses.AwaitingReview)
         {
@@ -1045,6 +1054,9 @@ public sealed class LegacyImportWebService(
             {
                 throw new InvalidOperationException($"Scan run #{scanRunId} does not point to a KCAS staging database.");
             }
+
+            if (await LegacyFundValuationOwnership.RefreshCountAsync(db, scanRunId, cancellationToken) == 0)
+                throw new InvalidOperationException("There are no legacy fund valuation changes to refresh. KCAS-owned valuations are retained.");
 
             await ReportProgressAsync(progress, "Backing up KCAS before replacing fund valuations...");
             await BackupTargetDatabaseAsync(cancellationToken);
@@ -1359,6 +1371,9 @@ public sealed class LegacyImportWebService(
                 await AimsMonthlyBalanceService.HasAppliedAsync(db, cancellationToken))
                 throw new InvalidOperationException("A legacy reset would remove native IAL or AIMS balance records or their audit. Use a scoped refresh instead.");
 
+            if ((await LegacyFundValuationOwnership.ManualIdsAsync(db, cancellationToken)).Length > 0)
+                throw new InvalidOperationException("A legacy reset would remove KCAS-owned valuations. Use a scoped refresh instead.");
+
             await DeleteImportHistoryAsync(db, cancellationToken);
             await DeleteComplianceOperationalDataAsync(db, cancellationToken);
 
@@ -1432,20 +1447,21 @@ public sealed class LegacyImportWebService(
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var protectIal = await IalMonthlyBalanceService.HasAppliedAsync(db, cancellationToken);
         var protectAims = await AimsMonthlyBalanceService.HasAppliedAsync(db, cancellationToken);
-        if (protectIal || protectAims)
+        var localIds = await LegacyFundValuationOwnership.ManualIdsAsync(db, cancellationToken);
+        var legacy = db.ClientFundValuations.Where(v => v.LegacyFundId >= 0 &&
+            (!protectIal || v.CompanyDescription == null || v.Administrator == null ||
+                v.CompanyDescription != IalMonthlyStatement.Provider || v.Administrator != IalMonthlyStatement.Administrator) &&
+            (!protectAims || v.CompanyDescription == null || v.Administrator == null ||
+                v.CompanyDescription != AimsMonthlyBalanceService.Provider || v.Administrator != AimsMonthlyBalanceService.Administrator));
+        var snapshots = db.LegacySourceSnapshots.Where(s => s.SourceTable == "tbl_fund" && s.SourceId >= 0);
+        if (localIds.Length > 0)
         {
-            await db.ClientFundValuations.Where(v =>
-                (!protectIal || v.CompanyDescription == null || v.Administrator == null ||
-                    v.CompanyDescription != IalMonthlyStatement.Provider || v.Administrator != IalMonthlyStatement.Administrator) &&
-                (!protectAims || v.CompanyDescription == null || v.Administrator == null ||
-                    v.CompanyDescription != AimsMonthlyBalanceService.Provider || v.Administrator != AimsMonthlyBalanceService.Administrator))
-                .ExecuteDeleteAsync(cancellationToken);
+            legacy = legacy.Where(v => !localIds.Contains(v.LegacyFundId));
+            var sourceIds = Array.ConvertAll(localIds, id => (long)id);
+            snapshots = snapshots.Where(s => !sourceIds.Contains(s.SourceId));
         }
-        else
-        {
-            await db.Database.ExecuteSqlRawAsync("DELETE FROM `ClientFundValuations`;", cancellationToken);
-        }
-        await db.Database.ExecuteSqlRawAsync("DELETE FROM `LegacySourceSnapshots` WHERE `SourceTable` = 'tbl_fund';", cancellationToken);
+        await legacy.ExecuteDeleteAsync(cancellationToken);
+        await snapshots.ExecuteDeleteAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
     }
 

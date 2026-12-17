@@ -122,7 +122,7 @@ public static class LegacyClientImportMapper
         return client;
     }
 
-    public static void ApplyUpdatedGraph(Client target, Client source)
+    public static void ApplyUpdatedGraph(Client target, Client source, string? resolvedFolder = null)
     {
         target.KanaanId = source.KanaanId;
         target.Title = source.Title;
@@ -131,7 +131,7 @@ public static class LegacyClientImportMapper
         target.SurnameOrEntityName = source.SurnameOrEntityName;
         target.DisplayName = source.DisplayName;
         target.Language = source.Language;
-        target.ClientFolder = source.ClientFolder;
+        target.ClientFolder = resolvedFolder ?? target.ClientFolder;
         if (ClientCategoryInference.CanApplyInferredCategory(target))
         {
             target.ClientCategory = source.ClientCategory;

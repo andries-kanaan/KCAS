@@ -101,6 +101,60 @@ public sealed class LegacyClientImportMapperTests
         Assert.Equal(ClientCategorySources.Manual, manualTarget.ClientCategorySource);
     }
 
+    [Fact]
+    public void Updated_phone_keeps_selected_folder_and_legacy_snapshot_keeps_source_path()
+    {
+        var row = SampleRow();
+        var current = LegacyClientImportMapper.Map(row, DateTime.UtcNow);
+        const string selected = @"C:\Download\_kanaan\ClientsKanaan\Selected family\Individual";
+        current.ClientFolder = selected;
+        row["work_tel"] = "New work number";
+        var incoming = LegacyClientImportMapper.Map(row, DateTime.UtcNow);
+        var folder = LegacyClientFolderResolver.Resolve(selected, incoming.ClientFolder,
+            @"C:\Download\_kanaan\ClientsKanaan", [], _ => throw new InvalidOperationException());
+        LegacyClientImportMapper.ApplyUpdatedGraph(current, incoming, folder);
+
+        Assert.Equal(selected, current.ClientFolder);
+        Assert.Contains(current.ContactPoints, point => point.Value == "New work number");
+        using var snapshot = JsonDocument.Parse(Assert.Single(current.LegacySnapshots).PayloadJson);
+        Assert.Equal(row["client_folder"], snapshot.RootElement.GetProperty("client_folder").GetString());
+    }
+
+    [Theory]
+    [InlineData(@"C:\Download\_kanaan\ClientsKanaan")]
+    [InlineData(@"E:\Userdata\Kanaan Trust\Clients")]
+    public void New_client_only_uses_existing_mapped_folder_on_this_server(string root)
+    {
+        const string incoming = @"z:\Kanaan Trust\Clients\Clients\Family\Person";
+        var expected = root + @"\Family\Person";
+        Assert.Equal(expected, LegacyClientFolderResolver.Resolve(null, incoming, root, [], path => path == expected));
+        Assert.Null(LegacyClientFolderResolver.Resolve(null, incoming, root, [], _ => false));
+    }
+
+    [Fact]
+    public void Stale_legacy_link_uses_unique_verified_evidence_not_a_name_guess()
+    {
+        const string root = @"C:\Download\_kanaan\ClientsKanaan";
+        const string stale = @"z:\Kanaan Trust\Clients\Clients\Person";
+        const string family = root + @"\Person (Family Trust)";
+        string[] paths = [family + @"\Proof\One.pdf", family + @"\Two.pdf"];
+        Assert.Equal(family, LegacyClientFolderResolver.Resolve(stale, stale, root, paths, path => path == family));
+        Assert.Equal(stale, LegacyClientFolderResolver.Resolve(stale, null, root, paths, _ => false));
+        Assert.Equal(stale, LegacyClientFolderResolver.Resolve(stale, stale, root,
+            [.. paths, root + @"\Other\Three.pdf"], path => path == family));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(@"Z:\Kanaan Trust\Clients\Clients")]
+    [InlineData(@"Z:\Kanaan Trust\Clients\Clients\..\Another")]
+    [InlineData(@"X:\Unknown\Person")]
+    public void Invalid_or_root_only_legacy_folders_are_not_probed(string? path)
+    {
+        Assert.Null(LegacyClientFolderResolver.Resolve(null, path, @"C:\Clients", [],
+            _ => throw new InvalidOperationException()));
+    }
+
     private static Dictionary<string, string?> SampleRow()
     {
         return new(StringComparer.OrdinalIgnoreCase)

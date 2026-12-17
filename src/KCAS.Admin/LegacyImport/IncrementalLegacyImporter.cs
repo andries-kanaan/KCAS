@@ -302,6 +302,7 @@ public sealed class IncrementalLegacyImporter(
     private async Task<int> ImportClientsAsync()
     {
         var failures = 0;
+        var folderRoot = await LegacyClientFolderResolver.LoadRootAsync(db);
         var existing = await db.Clients
             .Include(client => client.LegacySnapshots)
             .Include(client => client.PersonalProfile)
@@ -347,6 +348,7 @@ public sealed class IncrementalLegacyImporter(
                 var state = recorder.Stage("tbl_client", sourceId.Value, payload, null, nameof(Client), null, ReadDateTime(sourceRow, "date_updated"), approvedForApply);
                 if (approvedForApply)
                 {
+                    mapped.ClientFolder = await LegacyClientFolderResolver.ResolveAsync(db, null, mapped.ClientFolder, folderRoot);
                     mapped.LegacyReconciliationStatus = LegacyReconciliationStatuses.NewPendingReview;
                     db.Clients.Add(mapped);
                     await db.SaveChangesAsync();
@@ -377,7 +379,8 @@ public sealed class IncrementalLegacyImporter(
                 appliedChanged: approvedForApply);
             if (approvedForApply && rowState.Classification == LegacyImportClassifications.Changed)
             {
-                LegacyClientImportMapper.ApplyUpdatedGraph(current, mapped);
+                var folder = await LegacyClientFolderResolver.ResolveAsync(db, current, mapped.ClientFolder, folderRoot);
+                LegacyClientImportMapper.ApplyUpdatedGraph(current, mapped, folder);
             }
             current.LegacyReconciliationStatus = rowState.Classification == LegacyImportClassifications.Unchanged || rowState.ApplyStatus == LegacyImportApplyStatuses.Applied
                 ? LegacyReconciliationStatuses.UnchangedReconciled
@@ -604,7 +607,8 @@ public sealed class IncrementalLegacyImporter(
         var existing = await db.ClientFundValuations.ToDictionaryAsync(item => item.LegacyFundId);
         var protectIal = await IalMonthlyBalanceService.HasAppliedAsync(db);
         var protectAims = await AimsMonthlyBalanceService.HasAppliedAsync(db);
-        bool Native(ClientFundValuation v) => protectIal && IalMonthlyBalanceService.Owns(v.CompanyDescription, v.Administrator) ||
+        bool Native(ClientFundValuation v) => LegacyFundValuationOwnership.IsLocal(v.LegacyFundId, v.PayloadJson) ||
+            protectIal && IalMonthlyBalanceService.Owns(v.CompanyDescription, v.Administrator) ||
             protectAims && AimsMonthlyBalanceService.Owns(v.CompanyDescription, v.Administrator);
         var nativeIds = existing.Values.Where(Native).Select(v => v.LegacyFundId).ToHashSet();
 
