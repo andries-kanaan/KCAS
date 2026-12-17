@@ -172,7 +172,7 @@ else
                 Orphaned @selectedRun.OrphanedCount · Failed @selectedRun.FailedCount
             </p>
             <p class="text-muted mb-1">Source database: @selectedRun.SourceLabel · Snapshot SHA-256: @ShortHash(selectedRun.SourceSnapshotSha256)</p>
-            <p class="text-muted">During KanaanTrust reconciliation, fund valuations remain review-only because monthly replacement workflows create new primary IDs.</p>
+            <p class="text-muted">Legacy refreshes retain KCAS provider statements and balances managed through AIMS and IAL monthly imports.</p>
             @if (CanRefreshFundValuations)
             {
                 <p class="text-muted">Use <strong>Refresh monthly fund valuations</strong> to replace the current legacy fund valuation set from this staged snapshot. KCAS backs up the database first and leaves clients, notes, KYC, investment accounts/history, and compliance evidence unchanged.</p>
@@ -328,7 +328,7 @@ else
                             <td>@row.SourceTable</td>
                             <td>@row.SourceId</td>
                             <td><span class="badge text-bg-secondary">@row.Classification</span></td>
-                            <td>@row.ApplyStatus</td>
+                            <td>@(LegacyFundValuationOwnership.IsProtectedRow(row) ? "KCAS-owned" : row.ApplyStatus)</td>
                             <td>
                                 @if (!string.IsNullOrWhiteSpace(row.Error))
                                 {
@@ -382,7 +382,11 @@ else
                                 }
                             </td>
                             <td>
-                                @if (row.SourceTable == LegacyKycScheduleReconciliation.Table && groupedKycSourceIds.Contains(row.SourceId) &&
+                                @if (LegacyFundValuationOwnership.IsProtectedRow(row))
+                                {
+                                    <span class="text-muted">Retained in KCAS. No legacy refresh required.</span>
+                                }
+                                else if (row.SourceTable == LegacyKycScheduleReconciliation.Table && groupedKycSourceIds.Contains(row.SourceId) &&
                                      row.ApplyStatus == LegacyImportApplyStatuses.PendingReview)
                                 {
                                     <a href="#kyc-schedules">Review KYC schedule</a>
@@ -578,13 +582,7 @@ else
             eligible = eligible.Where(row => row.SourceTable != LegacyKycScheduleReconciliation.Table || !groupedNewIds.Contains(row.SourceId));
         eligibleNewCount = await eligible.CountAsync();
 
-        fundValuationRefreshItemCount = await Db.LegacyImportRowStates.AsNoTracking()
-            .Where(row => row.LegacyImportRunId == selectedRunId)
-            .Where(row => row.SourceTable == "tbl_fund")
-            .Where(row => row.Classification == LegacyImportClassifications.New ||
-                          row.Classification == LegacyImportClassifications.Changed ||
-                          row.Classification == LegacyImportClassifications.MissingFromSource)
-            .CountAsync();
+        fundValuationRefreshItemCount = await LegacyFundValuationOwnership.RefreshCountAsync(Db, selectedRun.Id);
 
         var recommendedCandidates = await Db.LegacyImportRowStates.AsNoTracking()
             .Include(row => row.Differences)
