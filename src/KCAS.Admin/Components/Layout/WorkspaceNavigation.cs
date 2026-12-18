@@ -17,6 +17,7 @@ public static class WorkspaceNavigation
         new("Investments", "bi-list-nested-nav-menu", [
             new("Fund modelling", "/investments/fund-models", KcasPermissions.InvestmentsView),
             new("AUM projections", "/investments/aum-projections", KcasPolicies.ApprovedAccount),
+            new("Retirement optimiser", "/investments/retirement-optimiser", KcasPermissions.AdvicePrepare),
             new("Fund modelling transfers", "/investments/fund-model-transfers", KcasPolicies.AdministratorOnly),
             new("Investment summary", "/investments/summary", KcasPermissions.InvestmentsView),
             new("Monthly balance import", "/investments/monthly-balance-import", KcasPolicies.AdministratorOnly),

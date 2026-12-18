@@ -18,6 +18,9 @@ else
     <div class="page-header">
         <div><p class="eyebrow">FAIS advice case</p><h1>@model.ClientName</h1><p class="text-muted mb-0">@Label(model.AdviceType) · Revision @model.Revision · @Label(model.Status)</p></div>
         <div class="header-actions">
+            <AuthorizeView Policy="@KcasPermissions.AdvicePrepare">
+                <a class="btn btn-outline-primary" href="@($"/investments/retirement-optimiser/{ClientId}?caseId={CaseId}")">Retirement optimiser</a>
+            </AuthorizeView>
             @if (IsApproved) { <a class="btn btn-primary" href="@($"/advice/{CaseId}/record.pdf")" target="_blank">Download approved PDF</a> }
             @if (!IsApproved) { <a class="btn btn-primary" href="@($"/advice/{CaseId}/draft-preview.pdf")" target="_blank">Download draft preview</a> }
             <details class="workspace-action-menu">
