@@ -104,6 +104,7 @@ builder.Services.AddScoped<FundWrapHistoryService>();
 builder.Services.AddScoped<FundNavHistoryService>();
 builder.Services.AddScoped<FundModelTransferService>();
 builder.Services.AddScoped<AumProjectionService>();
+builder.Services.AddScoped<RetirementPlanService>();
 builder.Services.AddScoped<FundModelRuntime>();
 builder.Services.AddHttpClient("FundPublicPrices", client =>
 {
@@ -191,6 +192,7 @@ builder.Services.AddSingleton<IEmailSender<ApplicationUser>, IdentityNoOpEmailSe
 var app = builder.Build();
 app.MapFundModelReports();
 app.MapAumProjectionReports();
+app.MapRetirementWorkspace();
 var webRoot = app.Environment.WebRootPath;
 
 if (app.Configuration.GetValue("Database:MigrateOnStartup", false))

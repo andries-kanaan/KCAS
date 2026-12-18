@@ -29,6 +29,9 @@ else
         </div>
         <div class="header-actions">
             <a class="btn btn-primary" href="@ClientPage("/compliance-review")">@ComplianceReviewActionLabel</a>
+            <AuthorizeView Policy="@KcasPermissions.AdvicePrepare">
+                <a class="btn btn-outline-primary" href="@($"/investments/retirement-optimiser/{Id}")">Retirement plans</a>
+            </AuthorizeView>
             <AuthorizeView Policy="@KcasPermissions.ClientsManage">
                 <Authorized>
                     <a class="btn btn-primary" href="@ClientPage("/edit")">Edit client</a>

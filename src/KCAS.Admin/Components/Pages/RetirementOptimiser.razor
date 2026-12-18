@@ -1,0 +1,416 @@
+@page "/investments/retirement-optimiser"
+@page "/investments/retirement-optimiser/{ClientId:int}"
+@rendermode InteractiveServer
+@attribute [Authorize(Policy = KcasPermissions.AdvicePrepare)]
+@using System.ComponentModel.DataAnnotations
+@using System.Text.Json
+@using KCAS.Admin.Data
+@inject AuthenticationStateProvider Auth
+@inject RetirementPlanService Plans
+@inject IJSRuntime JS
+@inject ILogger<RetirementOptimiser> Logger
+@implements IAsyncDisposable
+
+<PageTitle>Retirement optimiser</PageTitle>
+<div class="page-header">
+    <div><p class="eyebrow">Investments</p><h1>Retirement optimiser</h1>
+        @if (client != null)
+        {
+            <p class="text-muted mb-0">@client.Client.Name · Kanaan ID @client.Client.KanaanId @if (CaseId != null) { <span> · Advice #@CaseId</span> }</p>
+        }
+    </div>
+    @if (client != null)
+    {
+        <div class="header-actions">
+            <AuthorizeView Policy="@KcasPermissions.ClientsView">
+                <a class="btn btn-outline-secondary" href="@($"/clients/{ClientId}")">Client profile</a>
+            </AuthorizeView>
+            <AuthorizeView Policy="@KcasPermissions.AdviceView">
+                <a class="btn btn-outline-secondary" href="@AdviceUrl">@(CaseId.HasValue ? "Back to advice" : "Advice history")</a>
+            </AuthorizeView>
+            <a class="btn btn-outline-secondary" href="/investments/retirement-optimiser">Change client</a>
+        </div>
+    }
+</div>
+@if (error != null) { <div role="alert" class="alert alert-danger">@error</div> }
+@if (message != null) { <div role="status" class="alert alert-success">@message</div> }
+
+@if (ClientId == null)
+{
+    <section class="work-area">
+        <h2>Select a client</h2>
+        <form class="d-flex gap-2 mb-3" @onsubmit="Search" @onsubmit:preventDefault>
+            <input class="form-control" aria-label="Name or Kanaan ID" placeholder="Name or Kanaan ID" @bind="term" @bind:event="oninput" maxlength="150" />
+            <button class="btn btn-primary" disabled="@busy">Search</button>
+        </form>
+        @if (matches is { Count: 0 }) { <p>No clients found.</p> }
+        @foreach (var item in matches ?? [])
+        {
+            var saved = savedClients.FirstOrDefault(x => x.Client.Id == item.Id);
+            <a class="d-flex flex-wrap justify-content-between border-bottom py-2" href="@($"/investments/retirement-optimiser/{item.Id}")">
+                <span>@item.Name · @item.KanaanId</span>
+                <span>@(saved == null ? "New calculation" : $"Saved versions: {saved.Versions}")</span>
+            </a>
+        }
+    </section>
+    <section class="work-area">
+        <h2>Saved client plans</h2>
+        @if (savedClients.Count == 0 && !busy && error == null)
+        {
+            <p class="text-muted">No saved retirement plans yet.</p>
+        }
+        else if (savedClients.Count > 0)
+        {
+            <div class="table-responsive">
+                <table class="table align-middle">
+                    <thead><tr><th>Client</th><th>Kanaan ID</th><th>Versions</th><th>Last saved (UTC)</th></tr></thead>
+                    <tbody>
+                        @foreach (var saved in savedClients)
+                        {
+                            <tr>
+                                <td><a href="@($"/investments/retirement-optimiser/{saved.Client.Id}")">@saved.Client.Name</a></td>
+                                <td>@saved.Client.KanaanId</td><td>@saved.Versions</td>
+                                <td>@saved.LatestUtc.ToString("dd MMM yyyy HH:mm")</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </section>
+}
+else if (client != null && seed == null)
+{
+    @if (client.History.Count > 0)
+    {
+        <section class="work-area">
+            <h2>Saved versions</h2>
+            <div class="table-responsive">
+                <table class="table align-middle">
+                    <thead><tr><th>Plan</th><th>As at</th><th>Advice</th><th>Status</th><th>Saved (UTC)</th><th>By</th><th></th></tr></thead>
+                    <tbody>
+                        @foreach (var entry in client.History)
+                        {
+                            <tr><td>@entry.Plan.Name</td><td>@entry.Plan.AsOf.ToString("dd MMM yyyy")</td>
+                                <td>@entry.Plan.AdviceId</td><td>@(entry.Plan.Calculated ? "Calculated" : "Draft")</td>
+                                <td>@entry.Created.ToString("dd MMM yyyy HH:mm")</td><td>@entry.Actor</td>
+                                <td><button type="button" class="btn btn-sm btn-outline-primary" disabled="@busy" @onclick="() => Open(entry.Plan)">Open</button></td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    }
+    <section class="work-area">
+        <h2>New calculation</h2>
+        <div class="row g-3 mb-3">
+            <label class="col-md-6">Plan name<input class="form-control" maxlength="100" @bind="name" /></label>
+            <label class="col-md-3">Calculation date<input type="date" class="form-control" @bind="asOf" /></label>
+        </div>
+        @if (positions.Count > 0)
+        {
+            <h3>Investment balances</h3>
+            @if (client.RetirementAge is > 0 || client.OtherIncome is > 0)
+            {
+                <p class="text-muted">
+                    @if (client.RetirementAge is > 0) { <span>Recorded retirement age: @client.RetirementAge. </span> }
+                    @if (client.OtherIncome is > 0) { <span>Other income on file: R @client.OtherIncome.Value.ToString("N2") (period and continuation unconfirmed).</span> }
+                </p>
+            }
+            <div class="table-responsive">
+                <table class="table align-middle">
+                    <thead><tr><th>Account</th><th>Product</th><th>Valuation date</th><th class="text-end">Balance (ZAR)</th><th>Include as</th></tr></thead>
+                    <tbody>
+                        @foreach (var p in positions)
+                        {
+                            <tr><td>@p.Source.Account
+                                    @if (p.Reference != null) { <span class="badge text-bg-secondary">KYC only</span> }
+                                    else if (p.Source.Check) { <span class="badge text-bg-warning">Check account</span> }
+                                    @if (p.Source.Instruction != null) { <div class="small text-muted">@p.Source.Instruction</div> }
+                                </td>
+                                <td>@p.Source.Product</td><td>@(p.Source.Date?.ToString("dd MMM yyyy") ?? "Undated")</td>
+                                <td class="text-end">@p.Source.Value.ToString("N2")</td>
+                                <td>
+                                @if (p.Reference != null)
+                                {
+                                    <label><input type="checkbox" checked="@(p.Kind != "")" @onchange="e => p.Kind = e.Value is true ? p.Reference.Kind : string.Empty" />
+                                        Include @(p.Reference.Kind switch { "preservation" => "preservation fund", "ra" => "retirement annuity", _ => "cash reserve" })</label>
+                                }
+                                else
+                                {
+                                <select class="form-select" @bind="p.Kind" aria-label="@($"Treatment of {p.Source.Account}")">
+                                    <option value="">Not included</option>
+                                    <option value="annuity">Existing living annuity</option>
+                                    <option value="ra">Retirement annuity</option>
+                                    <option value="preservation">Preservation fund</option>
+                                    <option value="pension">Pension fund</option>
+                                    <option value="provident">Provident fund</option>
+                                    <option value="voluntary">Voluntary investment</option>
+                                    <option value="cash">Cash reserve</option>
+                                </select>
+                                }
+                                </td>
+                            </tr>
+                            @if (p.Reference != null && p.Kind != "")
+                            {
+                                <tr><td colspan="5">
+                                    <label>Confirmed amount for this plan (R)
+                                        <input type="number" class="form-control" min="0.01" step="0.01" @bind="p.Confirmed" />
+                                    </label>
+                                    <label>Balance date<input type="date" class="form-control" @bind="p.ConfirmedDate" /></label>
+                                </td></tr>
+                            }
+                            @if (p.Fund)
+                            {
+                                <tr><td colspan="5">
+                                    <div class="row g-2">
+                                        <label class="col-md-3">Vested (R)<input type="number" class="form-control" min="0" step="0.01" @bind="p.Vested" /></label>
+                                        <label class="col-md-3">Savings (R)<input type="number" class="form-control" min="0" step="0.01" @bind="p.Savings" /></label>
+                                        <label class="col-md-3">Retirement (R)<input type="number" class="form-control" min="0" step="0.01" @bind="p.Retirement" /></label>
+                                        <div class="col-md-3">Unallocated (R)<strong class="d-block">@p.Difference.ToString("N2")</strong></div>
+                                    </div>
+                                </td></tr>
+                            }
+                            else if (p.Kind == "voluntary")
+                            {
+                                <tr><td colspan="5"><label>Remaining cost base (R)<input type="number" class="form-control" min="0" step="0.01" @bind="p.Base" /></label></td></tr>
+                            }
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+        <button type="button" class="btn btn-primary" disabled="@busy" @onclick="Start">Start calculation</button>
+    </section>
+    <AuthorizeView Policy="@KcasPolicies.AdministratorOnly">
+        <details class="work-area">
+            <summary>Encrypted transfer</summary>
+            <label class="my-3">Package passphrase<input class="form-control" type="password" autocomplete="new-password" @bind="password" /></label>
+            @if (client.History.Count != 0)
+            {
+                <div class="d-flex gap-2 mb-3">
+                    <select class="form-select" @bind="exportId" aria-label="Saved version">
+                        @foreach (var v in client.History)
+                        {
+                            <option value="@v.Id">@v.Plan.Name · @v.Created.ToString("yyyy-MM-dd HH:mm") UTC</option>
+                        }
+                    </select>
+                    <button class="btn btn-outline-primary" @onclick="Export" disabled="@busy">Export</button>
+                </div>
+            }
+            <div class="d-flex gap-2">
+                <InputFile class="form-control" accept=".kcas-retirement" OnChange="Pick" disabled="@busy" />
+                <button class="btn btn-outline-primary" @onclick="Import" disabled="@(busy || upload == null)">Import</button>
+            </div>
+        </details>
+    </AuthorizeView>
+}
+else if (client != null)
+{
+    <NavigationLock ConfirmExternalNavigation="@dirty" OnBeforeInternalNavigation="Leaving" />
+    <div class="d-flex align-items-center flex-wrap gap-2 mb-2">
+        <input class="form-control w-auto" aria-label="Plan name" maxlength="100" @bind="name" @bind:after="MarkDirty" />
+        <span class="me-auto">@asOf.ToString("dd MMM yyyy")</span>
+        <button class="btn btn-outline-secondary" disabled="@busy" @onclick="Close">Client plans</button>
+        <button class="btn btn-primary" disabled="@(busy || handle == null)" @onclick="Save">Save new version</button>
+    </div>
+    <iframe title="Retirement tax optimiser" @ref="frame" sandbox="allow-scripts allow-downloads allow-modals"
+        style="width:100%;height:82vh;min-height:560px;border:1px solid var(--bs-border-color)"></iframe>
+}
+
+@code {
+    [Parameter] public int? ClientId { get; set; }
+    [SupplyParameterFromQuery(Name = "caseId")] public int? CaseId { get; set; }
+    private string AdviceUrl => $"/clients/{ClientId}/advice" + (CaseId is null ? "" : $"/{CaseId}");
+    private string term = "", name = "Retirement plan", password = "";
+    private string? message, error;
+    private RetirementContext? client;
+    private List<RetirementClient>? matches;
+    private List<RetirementPlanIndexEntry> savedClients = [];
+    private List<Position> positions = [];
+    private DateOnly asOf = DateOnly.FromDateTime(DateTime.Today);
+    private IBrowserFile? upload;
+    private long exportId;
+    private int? linkedCase;
+    private ElementReference frame;
+    private object? seed;
+    private IJSObjectReference? module, handle;
+    private DotNetObjectReference<RetirementOptimiser>? listener;
+    private bool busy, pending, dirty;
+    private sealed class Position(RetirementBalance source, RetirementReference? reference = null)
+    {
+        public RetirementBalance Source => source;
+        public RetirementReference? Reference => reference;
+        public string Kind { get; set; } = source.Kind;
+        public decimal? Confirmed { get; set; }
+        public DateOnly? ConfirmedDate { get; set; }
+        public decimal Amount => Reference == null ? source.Value : Confirmed ?? 0;
+        public DateOnly? Date => Reference == null ? source.Date : ConfirmedDate;
+        public bool Fund => Kind is "ra" or "preservation" or "pension" or "provident";
+        public decimal Vested { get; set; }
+        public decimal Savings { get; set; }
+        public decimal Retirement { get; set; }
+        public decimal? Base { get; set; }
+        public decimal Difference => Amount - Vested - Savings - Retirement;
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        await Release();
+        client = null;
+        matches = null;
+        password = term = "";
+        upload = null;
+        error = message = null;
+        savedClients = [];
+        if (ClientId.HasValue) await Run(Load);
+        else await Run(async () => savedClients = await Plans.SavedClientsAsync((await Auth.GetAuthenticationStateAsync()).User));
+    }
+
+    private async Task Load()
+    {
+        client = await Plans.LoadAsync((await Auth.GetAuthenticationStateAsync()).User, ClientId!.Value, CaseId);
+        positions = client.Balances.Select(b => new Position(b)).ToList();
+        positions.AddRange(client.References.Select(r => new Position(
+            new RetirementBalance(r.Administrator ?? "KYC", r.Product, r.Date is DateTime d ? DateOnly.FromDateTime(d) : null,
+                r.Value, true, "", null, null, null), r)));
+        exportId = client.History.FirstOrDefault()?.Id ?? 0;
+        asOf = DateOnly.FromDateTime(DateTime.Today);
+        name = "Retirement plan";
+    }
+
+    private async Task Run(Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        error = message = null;
+        try { await action(); }
+        catch (ValidationException e) { error = e.Message; }
+        catch (UnauthorizedAccessException) { error = "You do not have access to this client or action."; }
+        catch (Exception e)
+        {
+            Logger.LogError(e, "Retirement plan action failed for client {Id}", ClientId);
+            error = "Could not complete the retirement plan action. Check your inputs and try again.";
+        }
+        finally { busy = false; }
+    }
+
+    private Task Search() => Run(async () => matches = await Plans.SearchAsync((await Auth.GetAuthenticationStateAsync()).User, term));
+    private void Start()
+    {
+        error = message = null;
+        if (asOf == default || string.IsNullOrWhiteSpace(name)) { error = "Specify a name and calculation date."; return; }
+        var selected = positions.Where(p => p.Kind != "").ToList();
+        foreach (var p in selected)
+        {
+            if (p.Reference != null && p.Amount <= 0) { error = $"Confirm the current amount for {p.Source.Product}."; return; }
+            if (p.Date > asOf) { error = $"The {p.Source.Account} valuation is after the calculation date."; return; }
+            if (p.Fund && (p.Difference != 0 || p.Vested < 0 || p.Retirement < 0 || p.Savings < 0))
+            { error = $"Check the fund split for {p.Source.Account}. The components must total the balance."; return; }
+            if (p.Kind == "voluntary" && p.Base is null or < 0)
+            { error = $"Supply the remaining cost base for {p.Source.Account}."; return; }
+        }
+        decimal Total(string kind) => selected.Where(p => p.Kind == kind).Sum(p => p.Amount);
+        decimal Basis(string kind) => selected.Where(p => p.Kind == kind).Sum(p => p.Base ?? 0);
+        linkedCase = CaseId;
+        seed = new { asOf, lang = client!.Language, seed = new {
+            client = client.Person, spouse = client.Partner, annuity = Total("annuity"), voluntary = Total("voluntary"),
+            cash = Total("cash"), wrapperBase = Basis("voluntary"),
+            retirementAge = client.RetirementAge,
+            drawdown = RetirementPlanService.AnnuityRate(selected.Where(p => p.Kind == "annuity").Select(p => p.Source), asOf),
+            sources = selected.Select(p => new { p.Source.Account, p.Source.Product, p.Date, p.Amount, p.Kind, p.Base, fromKyc = p.Reference != null }),
+            funds = selected.Where(p => p.Fund).Select(p => new { p.Kind, label = p.Source.Account + " " + p.Source.Product,
+                kcasLabel = p.Source.Product, statementDate = p.Date?.ToString("yyyy-MM-dd") ?? "",
+                p.Vested, p.Savings, p.Retirement, onceOffUsed = false })
+        }};
+        pending = true;
+    }
+
+    private void Open(RetirementPlan plan)
+    {
+        message = error = null;
+        name = plan.Name;
+        asOf = plan.AsOf;
+        linkedCase = CaseId ?? plan.AdviceId;
+        seed = new { asOf, @case = plan.Snapshot.GetProperty("case"), lang = plan.Snapshot.GetProperty("lang"), calculated = plan.Calculated };
+        pending = true;
+    }
+
+    private async Task<IJSObjectReference> Module() => module ??= await JS.InvokeAsync<IJSObjectReference>("import", "./retirement.js");
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!pending) return;
+        pending = false;
+        await Run(async () => {
+            listener ??= DotNetObjectReference.Create(this);
+            handle = await (await Module()).InvokeAsync<IJSObjectReference>("mount", frame, seed, listener);
+        });
+        StateHasChanged();
+    }
+
+    [JSInvokable]
+    public void MarkDirty()
+    {
+        dirty = true;
+        message = null;
+        StateHasChanged();
+    }
+
+    private Task Save() => Run(async () => {
+        if (handle == null) return;
+        await using var stream = await handle.InvokeAsync<IJSStreamReference>("snapshot");
+        await using var input = await stream.OpenReadStreamAsync(RetirementPlanService.Limit);
+        var snapshot = await JsonSerializer.DeserializeAsync<JsonElement>(input);
+        var saved = await Plans.SaveAsync((await Auth.GetAuthenticationStateAsync()).User, ClientId!.Value, linkedCase, name, asOf, snapshot);
+        dirty = false;
+        message = saved.Plan.Calculated ? $"Calculation saved as version #{saved.Id}." : $"Draft saved as version #{saved.Id}. Complete the outstanding inputs to calculate.";
+    });
+
+    private void Pick(InputFileChangeEventArgs args) => upload = args.File;
+    private Task Export() => Run(async () => {
+        var bytes = await Plans.ExportAsync((await Auth.GetAuthenticationStateAsync()).User, ClientId!.Value, exportId, password);
+        password = "";
+        await (await Module()).InvokeVoidAsync("download", bytes);
+    });
+    private Task Import() => Run(async () => {
+        if (upload == null) return;
+        await using var stream = upload.OpenReadStream(RetirementPlanService.Limit + 4096);
+        using var data = new MemoryStream();
+        await stream.CopyToAsync(data);
+        var saved = await Plans.ImportAsync((await Auth.GetAuthenticationStateAsync()).User, ClientId!.Value, data.ToArray(), password);
+        password = "";
+        upload = null;
+        await Load();
+        message = $"Imported {saved.Plan.Name} as version #{saved.Id}.";
+    });
+
+    private async Task<bool> CanLeave() => !dirty || await JS.InvokeAsync<bool>("confirm", "Leave without saving the latest changes?");
+    private async Task Leaving(LocationChangingContext args)
+    {
+        if (busy || !await CanLeave()) args.PreventNavigation();
+    }
+    private async Task Close()
+    {
+        if (await CanLeave()) await Run(async () => { await Release(); await Load(); });
+    }
+    private async Task Release()
+    {
+        seed = null;
+        pending = dirty = false;
+        if (handle == null) return;
+        await handle.InvokeVoidAsync("close");
+        await handle.DisposeAsync();
+        handle = null;
+    }
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await Release();
+            if (module != null) await module.DisposeAsync();
+        }
+        catch (JSDisconnectedException) { }
+        listener?.Dispose();
+    }
+}
